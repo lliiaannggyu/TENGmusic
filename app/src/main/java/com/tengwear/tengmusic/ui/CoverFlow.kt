@@ -137,26 +137,16 @@ fun AlbumCoverFlow(
     buzzAmpHolder.value = (255 * buzzStrength / 100).coerceIn(1, 255)
     val buzzSuppressUntil = remember { mutableStateOf(0L) }
 
-    // 只有在「首次打开、动画播放期间」才按距离算渐显；动画结束后恒为 1，
-    // 彻底杜绝「一圈有封面一圈黑白 / 滑动闪卡」——那些都是透明度长期依赖固定
-    // startAlbumIdx 距离、而循环列表 content 下标会不断平移导致的。
-    val animActive = remember { mutableStateOf(true) }
-    // 动画进度用普通 State 承载：每帧写入会触发重组，保证渐显逐帧刷新
-    // （Animatable.value 不是 State，直接读不会触发重组，之前动画"时有时无"就源于此）
-    val animProgress = remember { mutableFloatStateOf(0f) }
     // 定位/回环跳转期间抑制「兜底归位」，否则会把刚定位好的列表又拽回去
     val suppressSnapUntil = remember { mutableStateOf(0L) }
 
-    // 首次定位+展开动画只允许执行一次：此前 LaunchedEffect(active, albums.size) 在
-    // 「从专辑详情返回专辑流」时也会重新触发 —— 把用户硬拽回当前播放专辑并重播
-    // 520ms 定位动画，正是「动画乱跳/卡顿」的来源。现在用标记保证一次会话只播一次
-    // （浮层整体关闭时组合销毁、remember 重置，下次打开仍会正常播放）。
+    // 首次定位只允许执行一次：此前 LaunchedEffect(active, albums.size) 在
+    // 「从专辑详情返回专辑流」时也会重新触发 —— 把用户硬拽回当前播放专辑，
+    // 正是「动画乱跳/卡顿」的来源。现在用标记保证一次会话只定位一次
+    // （浮层整体关闭时组合销毁、remember 重置，下次打开仍会正常定位）。
     val didInitialPlacement = remember { mutableStateOf(false) }
-    // 展开动画的距离锚点（v1.47 原版语义）：打开时定位到的 content 下标。
-    // dist 按这个固定锚点算，不跟随滑动 —— 原版「从中间向两边展开」的层次感来源。
-    val startContentIdx = remember { mutableIntStateOf(0) }
-    // v1.66 性能精简：删除两段式交叠（animStarted）与回弹脉冲（bounceScale），
-    // 只保留最初的线性展开动画 —— 低性能设备上附加动画只耗性能不添体验。
+    // v1.73：展开动画已整体删除 —— 卡片直接以最终尺寸/透明度出现，无渐显、无缩放、
+    // 无两段式交叠。少一层每帧状态读取，低性能设备滑动更稳。
 
     var state: CoverFlowState? = null
     state = rememberCoverFlowState(
@@ -249,11 +239,11 @@ fun AlbumCoverFlow(
         }
     }
 
-    // 进入专辑流：先定位到「当前正在播放」的专辑，然后播放从内向外展开动画
+    // 进入专辑流：先定位到「当前正在播放」的专辑（无任何展开动画，直接呈现）
     LaunchedEffect(active, albums.size) {
         if (!active || albums.isEmpty()) return@LaunchedEffect
-        // 从专辑详情返回（active 再次变 true）绝不重新定位/重播动画，
-        // 用户停在哪张专辑就留在哪张 —— 否则就是"返回时突然动画乱跳"。
+        // 从专辑详情返回（active 再次变 true）绝不重新定位，
+        // 用户停在哪张专辑就留在哪张 —— 否则就是"返回时突然乱跳"。
         if (didInitialPlacement.value) return@LaunchedEffect
         didInitialPlacement.value = true
         var tries = 0
@@ -265,21 +255,10 @@ fun AlbumCoverFlow(
         // 真实下标 → content 下标（落在中间的真实区，前后都有克隆环绕）
         val curContent = cloneHolder.value + curReal
         centeredIndex.value = curContent
-        startContentIdx.value = curContent
         buzzSuppressUntil.value = System.currentTimeMillis() + 900
         suppressSnapUntil.value = System.currentTimeMillis() + 900
         // 瞬时定位到当前专辑：绝不用动画滚动（否则打开瞬间会看到一串封面飞过＝像加载）
         state?.snapInstant(curContent)
-        // v1.66 精简：只保留最初的线性展开动画，立即随浮层滑入同步进行，
-        // 无两段式交叠、无回弹脉冲 —— 附加动画在低性能设备上只耗性能不添体验。
-        animActive.value = true
-        animProgress.value = 0f
-        // 线性 tween：从中间向两边依次渐显（v1.47 原版效果）
-        animate(0f, 1f, animationSpec = tween(durationMillis = 600, easing = LinearEasing)) { value, _ ->
-            animProgress.value = value
-        }
-        animProgress.value = 1f
-        animActive.value = false
     }
 
     // 进入专辑流即后台预解码全部封面进 LruCache：
@@ -382,33 +361,9 @@ fun AlbumCoverFlow(
                     },
                 ) { c ->
                     val real = realOf(c)
-                    // 两段式展开渲染（v1.60 性能版）：
-                    // alpha/scale 的计算全部放进 graphicsLayer 的 lambda —— 在绘制
-                    // 阶段读取 animActive/animProgress 等 state，动画每帧只重绘、
-                    // 不重组（此前在组合期算好再传参，动画期间每帧所有可见卡片
-                    // 整卡重组，滑动叠加时直接掉帧）。防闪黑白逻辑不变：
-                    // 动画结束后 lambda 短路恒 1，滑动/回环不再有透明度变化。
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .graphicsLayer {
-                                val active = animActive.value
-                                val start = startContentIdx.value
-                                val isCenter = c == start
-                                val appear = when {
-                                    !active -> 1f
-                                    isCenter -> 1f
-                                    else -> {
-                                        val dist = abs(c - start).toFloat()
-                                        (animProgress.value * 5.5f - dist).coerceIn(0f, 1f)
-                                    }
-                                }
-                                val sc = if (!active || isCenter) 1f else 0.45f + 0.55f * appear
-                                alpha = appear
-                                scaleX = sc
-                                scaleY = sc
-                            }
-                    ) {
+                    // v1.73：展开渐显/缩放已删除 —— 卡片直接以最终状态出现，
+                    // 不再有 alpha/scale 的逐帧读取，滑动/回环零透明变化。
+                    Box(modifier = Modifier.fillMaxSize()) {
                         albums.getOrNull(real)?.let { AlbumArtContent(album = it) }
                     }
                 }

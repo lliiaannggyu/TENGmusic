@@ -161,8 +161,6 @@ fun AudioSettingsScreen(
     onOpenListenTogether: () -> Unit = {},
     onOpenCustomAlbums: () -> Unit = {},
     onOpenThemeManager: () -> Unit = {},
-    loggedIn: Boolean = true,
-    onRequireLogin: () -> Unit = {},
     active: Boolean = true,
 ) {
     val eqEnabled by vm.eqEnabled.collectAsState()
@@ -196,8 +194,6 @@ fun AudioSettingsScreen(
     // 频段调节区是否展开（默认折叠，点标题展开预设 + 竖条调节）
     var eqExpanded by remember { mutableStateOf(false) }
     var showLicenses by remember { mutableStateOf(false) }
-    // 输入授权码覆盖层（v1.69）：设置页手动粘贴商店签发的加密授权码完成登录
-    var showAuthCodeInput by remember { mutableStateOf(false) }
     // 设置页各分组默认展开/折叠状态（常用分组默认展开，其余默认折叠，点标题展开）
     var secPlay by remember { mutableStateOf(true) }
     var secSound by remember { mutableStateOf(true) }
@@ -270,12 +266,8 @@ fun AudioSettingsScreen(
                     }
                 }
 
-                // ========== 2. 音效（均衡器，默认展开；登录后可用）==========
-                collapsibleSection(
-                    "音效", secSound,
-                    { if (loggedIn) secSound = !secSound else onRequireLogin() },
-                    accent, locked = !loggedIn,
-                ) {
+                // ========== 2. 音效（均衡器，默认展开）==========
+                collapsibleSection("音效", secSound, { secSound = !secSound }, accent) {
                     // EQ 开关（M3E SwitchButton）
                     item {
                         SwitchButton(
@@ -937,17 +929,13 @@ fun AudioSettingsScreen(
                 }
                 item {
                     Card(
-                        onClick = { if (loggedIn) onOpenThemeManager() else onRequireLogin() },
+                        onClick = onOpenThemeManager,
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(percent = 50),
                         colors = accentCardColors(accent),
                     ) {
-                        Text(if (loggedIn) "主题工坊" else "主题工坊 🔒", fontSize = 11.sp)
-                        Text(
-                            if (loggedIn) "自制播放器UI/歌词主题 · 导入·预览·切换·删除"
-                            else "登录后可用 · 点按前往商店授权",
-                            fontSize = 9.sp,
-                        )
+                        Text("主题工坊", fontSize = 11.sp)
+                        Text("自制播放器UI/歌词主题 · 导入·预览·切换·删除", fontSize = 9.sp)
                     }
                 }
                 item {
@@ -1071,47 +1059,6 @@ fun AudioSettingsScreen(
                     }
                 }
 
-                // 账号与授权（v1.68）：显示商店授权登录状态，可登录 / 登出
-                item {
-                    val ctx = LocalContext.current
-                    val email by remember { mutableStateOf(com.tengwear.tengmusic.StoreAuth.boundEmail(ctx)) }
-                    Card(
-                        onClick = {
-                            if (loggedIn) {
-                                com.tengwear.tengmusic.StoreAuth.logout(ctx)
-                                android.widget.Toast.makeText(ctx, "已登出，部分功能将锁定", android.widget.Toast.LENGTH_SHORT).show()
-                            } else {
-                                com.tengwear.tengmusic.StoreAuth.openAuth(ctx)
-                                if (!isStoreInstalled(ctx)) {
-                                    android.widget.Toast.makeText(ctx, "请先安装 TENC 商店", android.widget.Toast.LENGTH_SHORT).show()
-                                }
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(percent = 50),
-                        colors = accentCardColors(accent),
-                    ) {
-                        Text(if (loggedIn) "账号：已登录" else "账号：未登录 🔒", fontSize = 11.sp)
-                        Text(
-                            if (loggedIn) (email ?: "已绑定商店授权") else "点按前往商店授权登录",
-                            fontSize = 9.sp,
-                        )
-                    }
-                }
-
-                // 输入授权码（v1.69）：手动粘贴商店签发的加密授权码完成本地绑定
-                item {
-                    Card(
-                        onClick = { showAuthCodeInput = true },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(percent = 50),
-                        colors = accentCardColors(accent),
-                    ) {
-                        Text("输入授权码", fontSize = 11.sp)
-                        Text("粘贴商店签发的授权码，离线校验并登录", fontSize = 9.sp)
-                    }
-                }
-
                 // 版本号（用于确认当前安装的构建版本）
                 item {
                     Text(
@@ -1155,14 +1102,6 @@ fun AudioSettingsScreen(
                 }
             }
 
-            // 输入授权码覆盖层（v1.69）：手动粘贴商店签发的加密授权码
-            if (showAuthCodeInput) {
-                AuthCodeInputOverlay(
-                    accent = accent,
-                    onClose = { showAuthCodeInput = false },
-                    onBound = { showAuthCodeInput = false },
-                )
-            }
         }
     }
 }
@@ -1179,7 +1118,6 @@ private fun ScalingLazyListScope.collapsibleSection(
     expanded: Boolean,
     onToggle: () -> Unit,
     accent: Color,
-    locked: Boolean = false,
     content: ScalingLazyListScope.() -> Unit,
 ) {
     item {
@@ -1205,36 +1143,21 @@ private fun ScalingLazyListScope.collapsibleSection(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    if (locked) "$title 🔒" else title,
+                    title,
                     fontSize = 12.sp,
-                    color = if (locked) Color(0x99FFFFFF) else accent,
+                    color = accent,
                     modifier = Modifier.weight(1f),
                 )
-                if (!locked) {
-                    Text(
-                        "▼",
-                        fontSize = 11.sp,
-                        color = accent,
-                        modifier = Modifier.graphicsLayer { rotationZ = arrowAngle },
-                    )
-                }
+                Text(
+                    "▼",
+                    fontSize = 11.sp,
+                    color = accent,
+                    modifier = Modifier.graphicsLayer { rotationZ = arrowAngle },
+                )
             }
         }
     }
-    // 锁定分组：内容区替换为解锁提示，不展开真实功能
-    if (locked) {
-        item {
-            Card(
-                onClick = onToggle,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(percent = 50),
-                colors = accentCardColors(accent),
-            ) {
-                Text("登录后可用", fontSize = 11.sp, color = Color(0x99FFFFFF))
-                Text("点按前往商店授权登录", fontSize = 9.sp, color = Color.Gray)
-            }
-        }
-    } else if (expanded) {
+    if (expanded) {
         content()
     }
 }
@@ -1602,127 +1525,10 @@ private fun EqCurve(
 private fun formatFreq(hz: Int): String =
     if (hz >= 1000) "${hz / 1000}k" else "$hz"
 
-/** 是否已安装 TENC 商店（用于更新/反馈/登录跳商店前提示） */
+/** 是否已安装 TENC 商店（用于更新/反馈跳商店前提示） */
 private fun isStoreInstalled(ctx: Context): Boolean = try {
     @Suppress("DEPRECATION")
     ctx.packageManager.getPackageInfo(StoreAuth.STORE_PKG, 0) != null
 } catch (_: PackageManager.NameNotFoundException) {
     false
-}
-
-/**
- * 输入授权码覆盖层（v1.69）：设置页里手动粘贴商店签发的加密授权码。
- * 商店授权后会复制授权码到剪贴板，这里「从剪贴板填入」再「验证并绑定」，全程离线校验。
- */
-@Composable
-private fun AuthCodeInputOverlay(
-    accent: Color,
-    onClose: () -> Unit,
-    onBound: () -> Unit,
-) {
-    val ctx = LocalContext.current
-    var code by remember { mutableStateOf("") }
-    var tip by remember { mutableStateOf<String?>(null) }
-    val listState = rememberScalingLazyListState()
-    val listFr = rememberRotaryFocusRequester(true)
-    LaunchedEffect(Unit) {
-        try { listFr.requestFocus() } catch (_: Throwable) {}
-    }
-    val toast: (String) -> Unit = {
-        android.widget.Toast.makeText(ctx, it, android.widget.Toast.LENGTH_SHORT).show()
-    }
-
-    Box(Modifier.fillMaxSize().background(Color(0xFF06070A))) {
-        Column(Modifier.fillMaxSize()) {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    "✕", fontSize = 14.sp, color = Color.White, textAlign = TextAlign.Center,
-                    modifier = Modifier.size(24.dp).clip(CircleShape)
-                        .background(Color(0x22FFFFFF))
-                        .clickable(onClick = onClose),
-                )
-                Text("输入授权码", fontSize = 13.sp, color = accent)
-                Spacer(Modifier.size(24.dp))
-            }
-            ScalingLazyColumn(
-                state = listState,
-                modifier = Modifier.fillMaxSize().weight(1f).rotaryScroll(listState, listFr),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                item {
-                    Text(
-                        "在 TENC 商店完成授权后，授权码会复制到剪贴板。点下方按钮填入并验证。",
-                        fontSize = 9.sp, color = Color(0x99FFFFFF), textAlign = TextAlign.Center,
-                    )
-                }
-                item {
-                    CompactButton(onClick = {
-                        val clip = runCatching {
-                            (ctx.getSystemService(Context.CLIPBOARD_SERVICE)
-                                as android.content.ClipboardManager)
-                                .primaryClip?.getItemAt(0)?.text?.toString()
-                        }.getOrNull()
-                        if (clip.isNullOrBlank()) {
-                            tip = "剪贴板为空"; toast("剪贴板为空")
-                        } else {
-                            code = clip.trim(); tip = null; toast("已填入剪贴板内容")
-                        }
-                    }) { Text("从剪贴板填入", fontSize = 10.sp) }
-                }
-                item {
-                    Box(
-                        Modifier.fillMaxWidth(0.94f).height(110.dp)
-                            .background(Color(0xF212141A), RoundedCornerShape(12.dp))
-                            .border(1.dp, accent.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
-                            .padding(8.dp),
-                    ) {
-                        BasicTextField(
-                            value = code,
-                            onValueChange = { code = it },
-                            textStyle = TextStyle(color = Color.White, fontSize = 9.sp),
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                        if (code.isEmpty()) {
-                            Text("在此粘贴授权码…", fontSize = 9.sp, color = Color(0x66FFFFFF))
-                        }
-                    }
-                }
-                if (tip != null) {
-                    item {
-                        Text(tip!!, fontSize = 9.sp, color = Color(0xFFFF8A9A), textAlign = TextAlign.Center)
-                    }
-                }
-                item {
-                    androidx.wear.compose.material3.Button(
-                        onClick = {
-                            if (code.isBlank()) {
-                                tip = "请先填入授权码"; toast("请先填入授权码")
-                            } else {
-                                val email = StoreAuth.verifyAndBind(ctx, code)
-                                if (email != null) {
-                                    toast("登录成功：$email")
-                                    onBound()
-                                } else {
-                                    // 精确诊断失败原因（v1.70），替代笼统的「无效或过期」
-                                    val reason = StoreAuth.diagnose(ctx, code)
-                                    tip = reason; toast(reason)
-                                }
-                            }
-                        },
-                        colors = androidx.wear.compose.material3.ButtonDefaults.buttonColors(
-                            containerColor = accent, contentColor = Color(0xFF06343B),
-                        ),
-                    ) { Text("验证并绑定", fontSize = 11.sp) }
-                }
-                item {
-                    Text("授权码仅在本机离线校验，不联网、不上传。", fontSize = 8.sp,
-                        color = Color.Gray, textAlign = TextAlign.Center)
-                }
-            }
-        }
-    }
 }
