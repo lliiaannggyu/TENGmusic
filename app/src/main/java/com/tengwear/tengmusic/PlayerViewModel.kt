@@ -179,6 +179,16 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private val _flowBuzzStrength = MutableStateFlow(SettingsRepository.getFlowBuzzStrength(getApplication()))
     val flowBuzzStrength = _flowBuzzStrength.asStateFlow()
 
+    /** 专辑流展开动画开关（v1.74，默认开启；设置页可关） */
+    private val _flowAnimEnabled = MutableStateFlow(SettingsRepository.getFlowAnimEnabled(getApplication()))
+    val flowAnimEnabled = _flowAnimEnabled.asStateFlow()
+
+    /** 设置专辑流展开动画开关 */
+    fun setFlowAnimEnabled(on: Boolean) {
+        SettingsRepository.setFlowAnimEnabled(getApplication(), on)
+        _flowAnimEnabled.value = on
+    }
+
     /**
      * 进度条样式：0 = 圆环（默认），1 = 波浪圆环（M3E 官方
      * CircularWavyProgressIndicator 同款：轨道平弧 + 进度正弦波沿弧流动）。
@@ -964,11 +974,26 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------------- 自定义音源 / 在线搜索下载 ----------------
 
-    /** 新增自定义音源（网易云接口兼容 API 基址） */
+    /**
+     * 新增自定义音源（网易云接口兼容 API / 洛雪 LX 脚本）。
+     * 先按地址猜类型（/script、.js 结尾视为 LX 脚本）；其它地址后台抓一次内容探测，
+     * 若其实是 LX 脚本（如 https://xxx/script 变体路径）则回写类型。
+     */
     fun addMusicSource(name: String, baseUrl: String) {
-        if (baseUrl.isBlank()) return
-        SettingsRepository.addMusicSource(getApplication(), MusicSource(name.trim(), baseUrl.trim()))
+        val url = baseUrl.trim()
+        if (url.isBlank()) return
+        val guessKind = if (MusicSource.looksLikeLxUrl(url)) MusicSource.KIND_LX else MusicSource.KIND_REST
+        SettingsRepository.addMusicSource(getApplication(), MusicSource(name.trim(), url, guessKind))
         _musicSources.value = SettingsRepository.getMusicSources(getApplication())
+        if (guessKind == MusicSource.KIND_REST) {
+            viewModelScope.launch(Dispatchers.IO) {
+                val text = OnlineMusicApi.fetchText(url, 6000) ?: return@launch
+                if (OnlineMusicApi.looksLikeLxScript(text)) {
+                    SettingsRepository.updateMusicSourceKind(getApplication(), url, MusicSource.KIND_LX)
+                    _musicSources.value = SettingsRepository.getMusicSources(getApplication())
+                }
+            }
+        }
     }
 
     /** 删除第 [index] 个自定义音源 */
@@ -982,11 +1007,21 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
      * 音源取播放直链 → 写入公共 Music/TENGMUSIC（MediaStore/扫描入库）→ 重扫曲库 → selectTrack 播放。
      * 进度通过 coverMessage 透出（下载页与封面工具共用同一提示条）。
      */
-    fun downloadOnlineSong(song: OnlineSong, sourceBaseUrl: String) {
+    fun downloadOnlineSong(song: OnlineSong, source: MusicSource) {
         _coverMessage.value = "正在获取链接：${song.title}"
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val audioUrl = OnlineMusicApi.playUrl(sourceBaseUrl, song.id)
+                val audioUrl = if (source.isLxScript) {
+                    _coverMessage.value = "正在解析音源脚本：${song.title}"
+                    LxSource.musicUrl(
+                        scriptUrl = source.baseUrl,
+                        songmid = song.id,
+                        name = song.title,
+                        singer = song.artist,
+                    )
+                } else {
+                    OnlineMusicApi.playUrl(source.baseUrl, song.id)
+                }
                 _coverMessage.value = "正在下载：${song.title}"
                 val newId = saveOnlineSong(getApplication(), song, audioUrl) { got ->
                     val mb = got / (1024 * 1024)

@@ -86,7 +86,10 @@ fun OnlineSearchScreen(vm: PlayerViewModel, active: Boolean) {
         scope.launch {
             try {
                 results = withContext(Dispatchers.IO) {
-                    OnlineMusicApi.search(src.baseUrl, keyword.trim())
+                    // LX 脚本音源只有 musicUrl 解析能力，搜索走内置酷我公开接口；
+                    // 直链在下载时由脚本解析（v1.74）
+                    if (src.isLxScript) OnlineMusicApi.searchKw(keyword.trim())
+                    else OnlineMusicApi.search(src.baseUrl, keyword.trim())
                 }
                 if (results.isEmpty()) error = "没有搜到「${keyword.trim()}」"
             } catch (t: Throwable) {
@@ -276,7 +279,7 @@ fun OnlineSearchScreen(vm: PlayerViewModel, active: Boolean) {
                     Card(
                         onClick = {
                             currentSource?.let {
-                                vm.downloadOnlineSong(song, it.baseUrl)
+                                vm.downloadOnlineSong(song, it)
                             }
                         },
                         modifier = Modifier.fillMaxWidth(0.94f),

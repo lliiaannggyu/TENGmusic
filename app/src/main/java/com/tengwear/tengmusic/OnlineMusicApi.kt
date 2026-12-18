@@ -91,6 +91,61 @@ object OnlineMusicApi {
         }
     }
 
+    /**
+     * 酷我搜索（v1.74）：LX 脚本音源（只有 musicUrl、没有搜索）的内置搜索后端。
+     * 走酷我公开 r.s 明文 JSON 接口；返回 id = 酷我 songmid（脚本 kw 渠道所需）。
+     */
+    fun searchKw(keyword: String, page: Int = 1, limit: Int = 30): List<OnlineSong> {
+        val url = "https://search.kuwo.cn/r.s?client=kt&all=" + enc(keyword) +
+            "&pn=" + (page - 1) + "&rn=" + limit +
+            "&uid=794762570&ver=kwplayer_ar_9.2.2.1&vipver=1&show_copyright_off=1&newver=1" +
+            "&ft=music&cluster=0&strategy=2012&encoding=utf8&rformat=json&vermerge=1&mobi=1&issubtitle=1"
+        val text = httpText(url) ?: throw IOException("搜索请求失败（网络/音源不可达）")
+        val arr = try {
+            JSONObject(text).optJSONArray("abslist")
+        } catch (_: Throwable) {
+            null
+        } ?: throw IOException("音源返回了无法解析的结果")
+        val list = mutableListOf<OnlineSong>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val id = o.optString("MUSICRID", "").removePrefix("MUSIC_").trim()
+            val title = cleanKwText(o.optString("SONGNAME", ""))
+            if (id.isBlank() || title.isBlank()) continue
+            val dur = o.optString("DURATION", "").trim().toLongOrNull() ?: 0L
+            list.add(
+                OnlineSong(
+                    id = id,
+                    title = title,
+                    artist = cleanKwText(o.optString("ARTIST", "")),
+                    album = cleanKwText(o.optString("ALBUM", "")),
+                    durationMs = dur * 1000L,
+                )
+            )
+        }
+        if (list.isEmpty()) throw IOException("音源返回了无法解析的结果")
+        return list
+    }
+
+    private fun cleanKwText(s: String): String = s
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#039;", "'")
+        .trim()
+
+    /** 抓取任意文本内容（导入音源时探测是否为 LX 脚本用）；失败返回 null */
+    fun fetchText(url: String, timeoutMs: Int = 8000): String? = httpText(url, timeoutMs)
+
+    /** 内容是否像洛雪音乐（LX）自定义源脚本 */
+    fun looksLikeLxScript(text: String): Boolean {
+        if (text.length < 32) return false
+        val sample = text.take(8192)
+        if (text.contains("globalThis.lx") || text.contains("lx.on(") || text.contains("lx.send(")) return true
+        return sample.contains("@name") && (text.contains("lx.request") || text.contains("EVENT_NAMES"))
+    }
+
     // ---------------- 内部：HTTP 与 JSON 宽松解析 ----------------
 
     private fun httpText(url: String, timeoutMs: Int = 12000): String? = try {

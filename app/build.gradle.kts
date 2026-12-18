@@ -12,8 +12,8 @@ android {
         applicationId = "com.tengwear.tengmusic"
         minSdk = 25          // Android 7.1：Wear OS 手表与普通安卓手机均可安装
         targetSdk = 36
-        versionCode = 73
-        versionName = "1.73"
+        versionCode = 74
+        versionName = "1.74"
     }
 
     buildFeatures {
@@ -99,6 +99,10 @@ dependencies {
 
     // 专辑封面加载
     implementation("io.coil-kt:coil-compose:2.6.0")
+
+    // 洛雪音乐（LX）自定义源脚本运行器（QuickJS 引擎，v1.74 在线音源支持 JS 脚本）
+    // 用 alpha13：Kotlin 2.0 编译（与项目 Kotlin 2.2 兼容），含 arm64/armv7/x86/x86_64
+    implementation("io.github.dokar3:quickjs-kt-android:1.0.0-alpha13")
 
     // 播放内核
     val media3 = "1.3.1"

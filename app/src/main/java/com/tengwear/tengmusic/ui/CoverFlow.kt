@@ -100,6 +100,8 @@ fun AlbumCoverFlow(
     val tracks by vm.tracks.collectAsState()
     val albums by vm.albums.collectAsState()
     val index by vm.currentIndex.collectAsState()
+    // 专辑流展开动画开关（v1.74，设置页可关；关闭则卡片直接呈现）
+    val animEnabled by vm.flowAnimEnabled.collectAsState()
     val context = LocalContext.current
 
     // ===== 环形专辑流 =====
@@ -145,8 +147,13 @@ fun AlbumCoverFlow(
     // 正是「动画乱跳/卡顿」的来源。现在用标记保证一次会话只定位一次
     // （浮层整体关闭时组合销毁、remember 重置，下次打开仍会正常定位）。
     val didInitialPlacement = remember { mutableStateOf(false) }
-    // v1.73：展开动画已整体删除 —— 卡片直接以最终尺寸/透明度出现，无渐显、无缩放、
-    // 无两段式交叠。少一层每帧状态读取，低性能设备滑动更稳。
+    // 展开动画状态（v1.74 恢复，受设置开关控制）：
+    // 动画进行时按与中心卡片的距离依次渐显+放大；结束后恒为最终状态，
+    // 滑动/回环不做透明度变化，避免「一圈有封面一圈黑白 / 闪卡」。
+    val animActive = remember { mutableStateOf(false) }
+    val animProgress = remember { mutableFloatStateOf(1f) }
+    // 展开动画的距离锚点：打开时定位到的 content 下标（固定不随滑动）
+    val startContentIdx = remember { mutableIntStateOf(0) }
 
     var state: CoverFlowState? = null
     state = rememberCoverFlowState(
@@ -259,6 +266,21 @@ fun AlbumCoverFlow(
         suppressSnapUntil.value = System.currentTimeMillis() + 900
         // 瞬时定位到当前专辑：绝不用动画滚动（否则打开瞬间会看到一串封面飞过＝像加载）
         state?.snapInstant(curContent)
+        // 展开动画（v1.74）：设置开关开启时，从中心向两侧依次渐显放大（600ms 线性）；
+        // 关闭则直接以最终状态呈现（省性能，低端设备可选）。
+        startContentIdx.value = curContent
+        if (!animEnabled) {
+            animActive.value = false
+            animProgress.value = 1f
+        } else {
+            animActive.value = true
+            animProgress.value = 0f
+            animate(0f, 1f, animationSpec = tween(durationMillis = 600, easing = LinearEasing)) { value, _ ->
+                animProgress.value = value
+            }
+            animProgress.value = 1f
+            animActive.value = false
+        }
     }
 
     // 进入专辑流即后台预解码全部封面进 LruCache：
@@ -361,9 +383,32 @@ fun AlbumCoverFlow(
                     },
                 ) { c ->
                     val real = realOf(c)
-                    // v1.73：展开渐显/缩放已删除 —— 卡片直接以最终状态出现，
-                    // 不再有 alpha/scale 的逐帧读取，滑动/回环零透明变化。
-                    Box(modifier = Modifier.fillMaxSize()) {
+                    // 展开渲染（v1.74 恢复，受设置开关控制）：alpha/scale 的计算放在
+                    // graphicsLayer lambda 里（绘制阶段读取状态，动画每帧只重绘不重组）。
+                    // 动画结束后 lambda 短路恒为 1，滑动/回环零透明度变化。
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                val active = animActive.value
+                                if (!active) {
+                                    alpha = 1f
+                                    scaleX = 1f
+                                    scaleY = 1f
+                                } else {
+                                    val start = startContentIdx.value
+                                    val isCenter = c == start
+                                    val appear = if (isCenter) 1f else {
+                                        val dist = abs(c - start).toFloat()
+                                        (animProgress.value * 5.5f - dist).coerceIn(0f, 1f)
+                                    }
+                                    val sc = if (isCenter) 1f else 0.45f + 0.55f * appear
+                                    alpha = appear
+                                    scaleX = sc
+                                    scaleY = sc
+                                }
+                            }
+                    ) {
                         albums.getOrNull(real)?.let { AlbumArtContent(album = it) }
                     }
                 }

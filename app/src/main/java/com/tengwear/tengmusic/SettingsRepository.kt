@@ -217,7 +217,23 @@ object SettingsRepository {
             .apply()
     }
 
-    // ---------------- 自定义在线音源（网易云接口兼容） ----------------
+    // ---------------- 专辑流展开动画开关（v1.74） ----------------
+
+    private const val KEY_FLOW_ANIM = "flow_anim_enabled"
+
+    /** 专辑流打开时的「从中间向两边」展开动画开关（默认开启） */
+    fun getFlowAnimEnabled(context: Context): Boolean =
+        context.getSharedPreferences("tengmusic_settings", Context.MODE_PRIVATE)
+            .getBoolean(KEY_FLOW_ANIM, true)
+
+    fun setFlowAnimEnabled(context: Context, on: Boolean) {
+        context.getSharedPreferences("tengmusic_settings", Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_FLOW_ANIM, on)
+            .apply()
+    }
+
+    // ---------------- 自定义在线音源（网易云接口兼容 / LX 脚本） ----------------
 
     private const val KEY_MUSIC_SOURCES = "music_sources"
 
@@ -230,7 +246,11 @@ object SettingsRepository {
             (0 until arr.length()).mapNotNull { i ->
                 val o = arr.optJSONObject(i) ?: return@mapNotNull null
                 val url = o.optString("baseUrl", "").trim()
-                if (url.isBlank()) null else MusicSource(o.optString("name", "").trim(), url)
+                if (url.isBlank()) null else MusicSource(
+                    o.optString("name", "").trim(),
+                    url,
+                    o.optString("kind", MusicSource.KIND_REST).ifBlank { MusicSource.KIND_REST },
+                )
             }
         } catch (_: Throwable) {
             emptyList()
@@ -242,6 +262,16 @@ object SettingsRepository {
         val cur = getMusicSources(context)
         if (cur.any { it.baseUrl == source.baseUrl.trim() }) return
         saveMusicSources(context, cur + source.copy(baseUrl = source.baseUrl.trim()))
+    }
+
+    /** 更新某音源的类型（如后台探测到其实是 LX 脚本后回写） */
+    fun updateMusicSourceKind(context: Context, baseUrl: String, kind: String) {
+        val cur = getMusicSources(context)
+        val idx = cur.indexOfFirst { it.baseUrl == baseUrl.trim() }
+        if (idx < 0 || cur[idx].kind == kind) return
+        val copy = cur.toMutableList()
+        copy[idx] = copy[idx].copy(kind = kind)
+        saveMusicSources(context, copy)
     }
 
     /** 按下标删除音源 */
@@ -258,6 +288,7 @@ object SettingsRepository {
             arr.put(org.json.JSONObject().apply {
                 put("name", it.name)
                 put("baseUrl", it.baseUrl)
+                put("kind", it.kind)
             })
         }
         context.getSharedPreferences("tengmusic_settings", Context.MODE_PRIVATE)

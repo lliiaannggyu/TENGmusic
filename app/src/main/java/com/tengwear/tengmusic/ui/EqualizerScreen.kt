@@ -186,6 +186,8 @@ fun AudioSettingsScreen(
     val accent = Color(lyricColor)
     // 自定义音源列表（音源分组用；在 Composable 顶层收集，不能放 lazy 作用域里）
     val sources by vm.musicSources.collectAsState()
+    // 专辑流展开动画开关（v1.74）
+    val flowAnimEnabled by vm.flowAnimEnabled.collectAsState()
 
     val listState = rememberScalingLazyListState()
     val listFr = rememberRotaryFocusRequester(active)
@@ -235,6 +237,20 @@ fun AudioSettingsScreen(
                             label = { Text("随机播放", fontSize = 11.sp) },
                             secondaryLabel = {
                                 Text(if (shuffle) "已开启" else "已关闭", fontSize = 9.sp)
+                            },
+                            colors = accentSwitchColors(accent),
+                        )
+                    }
+
+                    // 专辑流展开动画开关（v1.74）：关掉后打开专辑流直接呈现，更省性能
+                    item {
+                        SwitchButton(
+                            checked = flowAnimEnabled,
+                            onCheckedChange = { vm.setFlowAnimEnabled(it) },
+                            modifier = Modifier.fillMaxWidth(),
+                            label = { Text("专辑流展开动画", fontSize = 11.sp) },
+                            secondaryLabel = {
+                                Text(if (flowAnimEnabled) "打开时从中间向两边展开" else "已关闭（直接呈现）", fontSize = 9.sp)
                             },
                             colors = accentSwitchColors(accent),
                         )
@@ -871,7 +887,7 @@ fun AudioSettingsScreen(
                                 .padding(horizontal = 10.dp, vertical = 6.dp),
                         ) {
                             if (newUrl.isEmpty()) {
-                                Text("API 地址（https://…，网易云接口兼容）", fontSize = 9.sp, color = Color.Gray)
+                                Text("API 地址或洛雪音源脚本地址（https://…）", fontSize = 9.sp, color = Color.Gray)
                             }
                             BasicTextField(
                                 value = newUrl,
@@ -905,7 +921,7 @@ fun AudioSettingsScreen(
                             Text("地址需以 http(s):// 开头", fontSize = 9.sp, color = Color(0xFFFF8A9A))
                         }
                         Text(
-                            "用于「在线搜索」页搜索并下载音乐",
+                            "支持网易云接口兼容 API，或洛雪音乐自定义源脚本（.js / /script 地址）",
                             fontSize = 8.sp,
                             color = Color.Gray,
                             modifier = Modifier.padding(top = 4.dp),
