@@ -39,6 +39,7 @@ import androidx.compose.material.icons.filled.MusicNote
 import androidx.wear.compose.material3.Icon
 import androidx.wear.compose.material3.Text
 import androidx.compose.ui.text.style.TextOverflow
+import com.tengwear.tengmusic.MusicSource
 import com.tengwear.tengmusic.OnlineMusicApi
 import com.tengwear.tengmusic.OnlineSong
 import com.tengwear.tengmusic.PlayerViewModel
@@ -85,12 +86,32 @@ fun OnlineSearchScreen(vm: PlayerViewModel, active: Boolean) {
         error = null
         scope.launch {
             try {
+                var detectedLx = false
+                val kw = keyword.trim()
                 results = withContext(Dispatchers.IO) {
-                    // LX 脚本音源只有 musicUrl 解析能力，搜索走内置酷我公开接口；
-                    // 直链在下载时由脚本解析（v1.74）
-                    if (src.isLxScript) OnlineMusicApi.searchKw(keyword.trim())
-                    else OnlineMusicApi.search(src.baseUrl, keyword.trim())
+                    when {
+                        // LX 脚本音源只有 musicUrl 解析能力，搜索走内置酷我公开接口；
+                        // 直链在下载时由脚本解析（v1.74）
+                        src.isLxScript -> OnlineMusicApi.searchKw(kw)
+                        else -> try {
+                            OnlineMusicApi.search(src.baseUrl, kw)
+                        } catch (first: Throwable) {
+                            // v1.75：旧版本存下来的 /script 音源 kind 可能仍是 REST，
+                            // 拉一次地址内容确认是 LX 脚本后纠偏并改走酷我搜索，避免误报「返回格式无法解析」
+                            val text = OnlineMusicApi.fetchText(src.baseUrl, 6000)
+                            if (text != null && OnlineMusicApi.looksLikeLxScript(text)) {
+                                SettingsRepository.updateMusicSourceKind(
+                                    context.applicationContext, src.baseUrl, MusicSource.KIND_LX
+                                )
+                                detectedLx = true
+                                OnlineMusicApi.searchKw(kw)
+                            } else {
+                                throw first
+                            }
+                        }
+                    }
                 }
+                if (detectedLx) vm.refreshMusicSources()
                 if (results.isEmpty()) error = "没有搜到「${keyword.trim()}」"
             } catch (t: Throwable) {
                 error = "搜索失败：${t.message ?: t.javaClass.simpleName}"

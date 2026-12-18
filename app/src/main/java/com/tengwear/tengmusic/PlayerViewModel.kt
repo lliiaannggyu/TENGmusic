@@ -984,6 +984,10 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         if (url.isBlank()) return
         val guessKind = if (MusicSource.looksLikeLxUrl(url)) MusicSource.KIND_LX else MusicSource.KIND_REST
         SettingsRepository.addMusicSource(getApplication(), MusicSource(name.trim(), url, guessKind))
+        // v1.75：同地址可能早已存在（旧版本按 REST 存的），addMusicSource 会去重跳过，这里强制回写类型
+        if (guessKind == MusicSource.KIND_LX) {
+            SettingsRepository.updateMusicSourceKind(getApplication(), url, MusicSource.KIND_LX)
+        }
         _musicSources.value = SettingsRepository.getMusicSources(getApplication())
         if (guessKind == MusicSource.KIND_REST) {
             viewModelScope.launch(Dispatchers.IO) {
@@ -994,6 +998,11 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         }
+    }
+
+    /** 重新读取音源列表（搜索时探测到旧音源其实是 LX 脚本后刷新界面用） */
+    fun refreshMusicSources() {
+        _musicSources.value = SettingsRepository.getMusicSources(getApplication())
     }
 
     /** 删除第 [index] 个自定义音源 */

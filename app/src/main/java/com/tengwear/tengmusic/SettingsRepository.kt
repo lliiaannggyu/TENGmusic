@@ -249,7 +249,11 @@ object SettingsRepository {
                 if (url.isBlank()) null else MusicSource(
                     o.optString("name", "").trim(),
                     url,
-                    o.optString("kind", MusicSource.KIND_REST).ifBlank { MusicSource.KIND_REST },
+                    // v1.75：旧版本保存的音源没有 kind 字段（默认 rest），或用户升级前已添加过 /script 地址，
+                    // 这里按地址强制纠偏为 LX，避免把 LX 脚本当 REST 接口搜索导致「返回格式无法解析」
+                    if (o.optString("kind", "").trim() == MusicSource.KIND_LX ||
+                        MusicSource.looksLikeLxUrl(url)
+                    ) MusicSource.KIND_LX else MusicSource.KIND_REST,
                 )
             }
         } catch (_: Throwable) {
