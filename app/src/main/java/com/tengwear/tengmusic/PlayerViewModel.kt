@@ -8,6 +8,7 @@ import androidx.core.graphics.drawable.toBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
@@ -389,6 +390,15 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private val _sharedMode = MutableStateFlow(false)
     val sharedMode: StateFlow<Boolean> = _sharedMode.asStateFlow()
 
+    /**
+     * 是否正在播放「在线直链」歌曲（在线搜索点播，v1.76）。
+     * 该歌曲是一首临时 Track（uri=HTTP 音频地址），不在本地曲目表里，
+     * poll() 在此期间同样不得用队列下标反查覆盖当前曲目；
+     * 且在线模式下切到下一首/上一首、切歌都要退回本地队列时清除此标志。
+     */
+    private val _onlineMode = MutableStateFlow(false)
+    val onlineMode: StateFlow<Boolean> = _onlineMode.asStateFlow()
+
     /** 局域网传歌压缩阈值（MB）：超过该体积先压缩再传，对方收到后解压 */
     private val _lanCompressThresholdMb = MutableStateFlow(
         SettingsRepository.getLanCompressThresholdMb(getApplication())
@@ -596,7 +606,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             _speed.value = c.playbackParameters.speed
             // 一起听模式下当前曲目是缓存里的推送歌曲（不在本地曲目表中），
             // 不能用 controller 队列下标反查覆盖，否则显示会跳回本地曲目
-            if (!_sharedMode.value) {
+            if (!_sharedMode.value && !_onlineMode.value) {
                 val idx = if (c.mediaItemCount > 0) resolveGlobalIndex(c.currentMediaItemIndex) else -1
                 if (idx != _currentIndex.value) {
                     _currentIndex.value = idx
@@ -833,6 +843,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 .getOrNull()?.takeIf { it.isNotBlank() }
         }
         LanManager.pushListenSession(peer, tracks, lyrics)
+        _onlineMode.value = false // 一起听优先，退出在线即播
         _listenQueue.value = tracks
         _listenIndex.value = 0
         _sharedMode.value = true
@@ -848,6 +859,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     fun startListenAsGuest() {
         val songs = LanManager.getListenSongs()
         if (songs.isEmpty()) return
+        _onlineMode.value = false // 一起听优先，退出在线即播
         val tracks = songs.map { s ->
             Track(
                 id = -1L,
@@ -1009,6 +1021,77 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     fun removeMusicSource(index: Int) {
         SettingsRepository.removeMusicSource(getApplication(), index)
         _musicSources.value = SettingsRepository.getMusicSources(getApplication())
+    }
+
+    /**
+     * 在线即播（v1.76）：解析出音频直链后直接交给 ExoPlayer 流式播放，
+     * 不再下载、不写入 MediaStore、不重扫曲库。
+     *
+     * 用一首临时 Track（uri=HTTP 直链，id=-2 与本地/一起听区分）承载当前曲目，
+     * 并置 _onlineMode=true 让 poll() 不用队列下标把它反查回本地列表。
+     * 用户在本地曲库点任意歌曲（selectTrack/playItems）或进入一起听时会自动退出该模式。
+     */
+    fun playOnlineSong(song: OnlineSong, source: MusicSource) {
+        _coverMessage.value = "正在获取在线链接：${song.title}"
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val audioUrl = if (source.isLxScript) {
+                    _coverMessage.value = "正在解析音源脚本：${song.title}"
+                    LxSource.musicUrl(
+                        scriptUrl = source.baseUrl,
+                        songmid = song.id,
+                        name = song.title,
+                        singer = song.artist,
+                    )
+                } else {
+                    OnlineMusicApi.playUrl(source.baseUrl, song.id)
+                }
+                if (audioUrl.isBlank()) throw java.io.IOException("音源没有返回播放直链")
+                val onlineTrack = Track(
+                    id = -2L,
+                    title = song.title,
+                    artist = song.artist,
+                    album = song.album,
+                    albumId = -2L,
+                    duration = song.durationMs,
+                    displayName = song.title,
+                    uri = Uri.parse(audioUrl),
+                )
+                withContext(Dispatchers.Main) {
+                    _onlineMode.value = true
+                    activeQueueIds = null
+                    _currentIndex.value = -1
+                    _currentTrack.value = onlineTrack
+                    _lyrics.value = emptyList()
+                    _lyricIndex.value = -1
+                    _albumColor.value = null
+                    recomputeLyricColor()
+                    val item = MediaItem.Builder()
+                        .setUri(audioUrl)
+                        .setMediaMetadata(
+                            MediaMetadata.Builder()
+                                .setTitle(song.title)
+                                .setArtist(song.artist)
+                                .setAlbumTitle(song.album)
+                                .build()
+                        )
+                        .build()
+                    val playOnline = { c: androidx.media3.session.MediaController ->
+                        c.setMediaItems(listOf(item), 0, 0L)
+                        c.play()
+                    }
+                    val c = controller
+                    if (c == null) {
+                        pendingPlay = { controller?.let(playOnline) }
+                    } else {
+                        playOnline(c)
+                    }
+                    _coverMessage.value = "在线播放：${song.title}"
+                }
+            } catch (t: Throwable) {
+                _coverMessage.value = "在线播放失败：${t.message ?: t.javaClass.simpleName}"
+            }
+        }
     }
 
     /**
@@ -1190,6 +1273,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
      * controller 未就绪时缓存意图，连接后自动补播（不再静默丢失）。
      */
     fun selectTrack(i: Int) {
+        _onlineMode.value = false // 从在线即播切回本地曲库
         val items = _tracks.value.map { MediaItem.fromUri(it.uri) }
         if (items.isEmpty()) return
         val idx = i.coerceIn(0, items.lastIndex)
@@ -1318,6 +1402,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     /** 用给定曲目列表重建播放队列并播放（从头）。controller 未就绪时缓存，连接后补播 */
     private fun playItems(items: List<Track>) {
         if (items.isEmpty()) return
+        _onlineMode.value = false // 从在线即播切回本地队列
         // 记录队列 id 序列：poll 据此把队列内下标映射回全局下标（见 resolveGlobalIndex）
         activeQueueIds = items.map { it.id }
         val c = controller

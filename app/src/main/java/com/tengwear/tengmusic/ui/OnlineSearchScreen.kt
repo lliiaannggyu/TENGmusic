@@ -58,8 +58,9 @@ private fun themeAccentDim(): Color = com.tengwear.tengmusic.AppTheme.withAlpha(
  *
  * - 音源来自设置页「音源」分组导入的自定义 API（网易云接口兼容，可导入多个）
  * - 输入关键词搜索 → 结果列表
- * - 点结果 = 下载进本地曲库（Music/TENGMUSIC）→ 成功后自动用原播放器播放
- *   （下载进度/结果走 vm.coverMessage 提示条，与封面工具共用）
+ * - 点结果 = 在线即播（解析直链交给 ExoPlayer 流式播放，不再下载入库，v1.76）
+ * - 结果右侧「下载」= 可选：把歌曲存进本地曲库以便离线听
+ *   （进度/结果走 vm.coverMessage 提示条，与封面工具共用）
  */
 @Composable
 fun OnlineSearchScreen(vm: PlayerViewModel, active: Boolean) {
@@ -299,9 +300,8 @@ fun OnlineSearchScreen(vm: PlayerViewModel, active: Boolean) {
                 items(results) { song ->
                     Card(
                         onClick = {
-                            currentSource?.let {
-                                vm.downloadOnlineSong(song, it)
-                            }
+                            // 点击 = 在线即播（v1.76）：解析直链后直接流式播放，不下载
+                            currentSource?.let { vm.playOnlineSong(song, it) }
                         },
                         modifier = Modifier.fillMaxWidth(0.94f),
                         shape = RoundedCornerShape(percent = 50),
@@ -320,7 +320,7 @@ fun OnlineSearchScreen(vm: PlayerViewModel, active: Boolean) {
                                     .filter { it.isNotBlank() }
                                     .joinToString(" · ")
                                 Text(
-                                    if (sub.isBlank()) "点击下载并用播放器播放" else sub,
+                                    if (sub.isBlank()) "点击在线播放" else sub,
                                     fontSize = 8.sp,
                                     color = Color.Gray,
                                     maxLines = 1,
@@ -331,6 +331,16 @@ fun OnlineSearchScreen(vm: PlayerViewModel, active: Boolean) {
                                 song.durationText,
                                 fontSize = 9.sp,
                                 color = Color.Gray,
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            // 可选：下载到本地离线听（与卡片点击的在线播放互不干扰）
+                            Text(
+                                "下载",
+                                fontSize = 8.sp,
+                                color = themeAccent(),
+                                modifier = Modifier.clickable {
+                                    currentSource?.let { vm.downloadOnlineSong(song, it) }
+                                }.padding(horizontal = 4.dp, vertical = 2.dp),
                             )
                         }
                     }
