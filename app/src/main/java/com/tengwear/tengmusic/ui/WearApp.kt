@@ -111,6 +111,30 @@ fun WearMusicApp(vm: PlayerViewModel) {
                     }
                 }
 
+                /**
+                 * 专辑流上滑整张专辑入口（v1.77）：
+                 * 专辑卡片的翻转/放大/模糊动画已在 AlbumCoverFlow 手势里走完，
+                 * 这里接着播放该专辑全部歌曲，并让播放器 UI 从模糊到清晰出现。
+                 */
+                fun playAlbumFromSwipe(album: Album) {
+                    vm.playAlbumAll(album)
+                    scope.launch {
+                        // 先置为最模糊（覆盖层仍盖着，看不到闪变）
+                        playerBlur.floatValue = 1f
+                        // 若当前不在播放器页（从歌词/设置打开专辑流），先瞬切到第 0 页
+                        if (pager.currentPage != 0) pager.scrollToPage(0)
+                        // 关闭专辑流覆盖层，露出模糊的播放器 UI
+                        showAlbumFlow = false
+                        openAlbum = null
+                        // 播放器 UI 模糊出现：模糊度 1 → 0（450ms 线性）
+                        val steps = 30
+                        for (i in steps downTo 0) {
+                            playerBlur.floatValue = i / steps.toFloat()
+                            kotlinx.coroutines.delay(15)
+                        }
+                    }
+                }
+
                 // 返回键：从最上层逐层退出
                 BackHandler(enabled = showThemeManager) { showThemeManager = false }
                 BackHandler(enabled = !showThemeManager && showFilePicker) { showFilePicker = false }
@@ -241,6 +265,7 @@ fun WearMusicApp(vm: PlayerViewModel) {
                             modifier = Modifier.fillMaxSize(),
                             onBack = { showAlbumFlow = false },
                             onOpenAlbum = { showAlbumFlow = true; openAlbum = it },
+                            onSwipeUpPlay = { playAlbumFromSwipe(it) },
                             active = showAlbumFlow && openAlbum == null,
                         )
                     }

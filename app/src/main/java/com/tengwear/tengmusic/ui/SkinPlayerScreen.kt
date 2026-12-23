@@ -124,8 +124,23 @@ fun SkinPlayerScreen(
     val density = LocalDensity.current
     val themeColor = Color(android.graphics.Color.parseColor("#34C7F4"))
 
-    // v1.67：波浪自转动画已删除（性能优先），波浪盘静止（phase 恒 0）。
-    val phase = 0f
+    // 界面动画开关（v1.74 起；v1.77 同时控制波浪进度条自转/波幅过渡）
+    val animEnabled by vm.flowAnimEnabled.collectAsState()
+
+    // 波浪盘自转周期由皮肤 progress 控件的 waveSpeed 决定；
+    // 受 active / isPlaying / 动画开关控制：页面不可见、暂停或关闭动画时停止重绘。
+    val waveSpeed = skin.widgets.firstOrNull { it.id == "progress" && it.ringStyle == "wave" }?.waveSpeed ?: 16000
+    var phase by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(active, isPlaying, animEnabled, waveSpeed) {
+        if (!active || !isPlaying || !animEnabled) return@LaunchedEffect
+        while (isActive && isPlaying) {
+            val from: Float = phase
+            animate(from, from + 1f, animationSpec = tween(waveSpeed, easing = LinearEasing)) { value, _ ->
+                phase = value
+            }
+            if (phase > 1024f) phase -= 1024f
+        }
+    }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val S: Dp = minOf(maxWidth, maxHeight)
@@ -217,6 +232,7 @@ fun SkinPlayerScreen(
                             strokeRatio = w.stroke / 100f,
                             amp = w.waveAmp, lobes = w.waveLobes, gap = w.waveGap,
                             speedMs = w.waveSpeed, phase = phase, isPlaying = isPlaying,
+                            animEnabled = animEnabled,
                         )
                     } else {
                         androidx.wear.compose.material3.CircularProgressIndicator(
@@ -365,9 +381,14 @@ private fun SkinWaveDial(
     speedMs: Int,
     phase: Float,
     isPlaying: Boolean,
+    animEnabled: Boolean = true,
 ) {
-    // 波幅直接切换（v1.67 删除平滑动画）
-    val ampF = if (isPlaying) 1f else 0f
+    // 波幅：播放=波浪、暂停=正圆；动画开关开启时 450ms 平滑过渡，关闭时直接切换
+    val ampF by animateFloatAsState(
+        targetValue = if (isPlaying) 1f else 0f,
+        animationSpec = tween(durationMillis = if (animEnabled) 450 else 0),
+        label = "skinAmp",
+    )
     // 三角查表（低端设备优化）：和角公式把每帧三角函数从 ~2160 次降到 2 次。
     // lobes 由皮肤配置，作为 remember key —— 正常不变，仅换皮肤时重建一次。
     val sampleN = 120

@@ -151,6 +151,8 @@ fun WearPlayerScreen(
     val themeArtistSp by vm.playerArtistSize.collectAsState()
     val themeBg by vm.playerBackground.collectAsState()
     val playerSkin by vm.playerSkin.collectAsState()
+    // 界面动画开关（v1.74 起；v1.77 同时控制波浪进度条自转/波幅过渡）
+    val animEnabled by vm.flowAnimEnabled.collectAsState()
     val current = tracks.getOrNull(index)
     val progress = if (duration > 0) position.toFloat() / duration.toFloat() else 0f
 
@@ -442,6 +444,7 @@ fun WearPlayerScreen(
                                             isPlaying = isPlaying && !isSeekingNow,
                                             accent = themeColor,
                                             active = active,
+                                            animEnabled = animEnabled,
                                         )
                                         PlayPauseButton(
                                             isPlaying = isPlaying,
@@ -888,12 +891,26 @@ private fun WavyDial(
     isPlaying: Boolean,
     accent: Color,
     active: Boolean = true,
+    animEnabled: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
-    // v1.67：装饰动画全部删除（性能优先）。波浪盘静止不自转，
-    // 只保留功能性变化：进度弧随播放进度、波幅随播放/暂停直接切换。
-    // ===== 三角查表 =====
-    // 波形静止后形状固定，查表让进度弧每次重绘也只需查表乘加、零三角函数。
+    // 波形旋转相位（v1.77 恢复）：受 active + isPlaying + 动画开关三控 ——
+    // 页面不可见、暂停或关掉动画时彻底冻结，Canvas 停止重绘；
+    // 和角公式分离采样点/相位，每帧仅 2 次三角函数，低端设备也不卡。
+    var phase by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(active, isPlaying, animEnabled) {
+        if (!active || !isPlaying || !animEnabled) return@LaunchedEffect
+        while (isActive && isPlaying) {
+            val from: Float = phase
+            animate(from, from + 1f, animationSpec = tween(16000, easing = LinearEasing)) { value, _ ->
+                phase = value
+            }
+            // 相位单调增长，超过 1024 整圈时归零（1024 圈=整数个 2π，cos/sin 完全不变）
+            if (phase > 1024f) phase -= 1024f
+        }
+    }
+    // ===== 三角查表（低端设备性能优化，视觉完全不变）=====
+    // cos(k(t−φ)) = cos(kt)·cos(kφ) + sin(kt)·sin(kφ)：kt 固定查表、kφ 每帧一次三角。
     val lobes = 10
     val sampleN = 120                       // 采样点（手表小屏肉眼无损）
     val twoPi = 2f * kotlin.math.PI.toFloat()
@@ -918,8 +935,12 @@ private fun WavyDial(
             }
         }
     }
-    // 波幅：播放=波浪、暂停=正圆，直接切换（不再做 450ms 平滑动画）
-    val ampF = if (isPlaying) 1f else 0f
+    // 波幅：播放=波浪、暂停=正圆；动画开关开启时 450ms 平滑过渡，关闭时直接切换
+    val ampF by animateFloatAsState(
+        targetValue = if (isPlaying) 1f else 0f,
+        animationSpec = tween(durationMillis = if (animEnabled) 450 else 0),
+        label = "waveAmp",
+    )
     Canvas(modifier.size(dialSize)) {
         val c = center
         val R = size.minDimension / 2f
@@ -928,10 +949,10 @@ private fun WavyDial(
         val strokeW = R * 0.108f                // 轨道线宽
         val gap = R * 0.072f                    // 暗缝
         val offset = strokeW / 2f + gap         // 色块边缘 = 波浪线内移量
-        // 波浪静止（v1.67 删除自转）：相位固定为 0 → cos(0)=1 / sin(0)=0，
-        // wr = cos(lobes·θ)，纯查表，零三角函数调用
-        val cosPhi = 1f
-        val sinPhi = 0f
+        // 每帧仅 2 次三角函数：kφ 的正余弦，把旋转相位带入和角公式
+        val kphi = lobes * phase * twoPi
+        val cosPhi = kotlin.math.cos(kphi)
+        val sinPhi = kotlin.math.sin(kphi)
         val ampA = amp * ampF
 
         // —— ① 实心波浪色块：r = r(θ) − offset（逐点平行于轨道） ——

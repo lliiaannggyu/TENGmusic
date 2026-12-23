@@ -1,5 +1,7 @@
 package com.tengwear.tengmusic.ui
 
+import android.graphics.RenderEffect
+import android.graphics.Shader
 import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
@@ -40,6 +42,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
@@ -48,7 +51,6 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Shader
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.graphicsLayer
@@ -74,6 +76,7 @@ import com.tengwear.tengmusic.coverflow.CoverFlowState
 import com.tengwear.tengmusic.coverflow.rememberCoverFlowState
 import kotlin.math.abs
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /**
  * 专辑选曲页（iPod Classic「Cover Flow」，v1.47 起按专辑浏览）：
@@ -82,6 +85,7 @@ import kotlinx.coroutines.delay
  * 交互：
  *  - 表冠旋转 → 每咔哒一格翻一张专辑
  *  - 轻触侧面封面 → 滚到正中；轻触已居中的封面 → 打开该专辑的歌曲列表
+ *  - 上滑居中的专辑 → 卡片跟手向上翻转、放大、模糊成背景 → 播放器UI模糊出现 → 播放该专辑全部歌曲
  *  - 下滑屏幕 → 返回播放页
  *  - 打开动画：先定位到当前播放的专辑，两侧专辑从内向外依次展开（线性）
  *
@@ -95,6 +99,7 @@ fun AlbumCoverFlow(
     sizeFraction: Float = 0.5f,
     onBack: () -> Unit = {},
     onOpenAlbum: (Album) -> Unit = {},
+    onSwipeUpPlay: (Album) -> Unit = {},
     active: Boolean = true,
 ) {
     val tracks by vm.tracks.collectAsState()
@@ -141,6 +146,15 @@ fun AlbumCoverFlow(
 
     // 定位/回环跳转期间抑制「兜底归位」，否则会把刚定位好的列表又拽回去
     val suppressSnapUntil = remember { mutableStateOf(0L) }
+
+    // ===== 上滑播放整张专辑（v1.77）=====
+    // 手指上滑时：中心专辑卡片跟手向上翻转（rotationX）+ 放大 + 逐渐模糊成背景；
+    // 松手过阈值 → 动画补完并回调 onSwipeUpPlay(album)；未过阈值 → 回弹复位。
+    // 进度/位移用 draw 阶段读取的 state，拖动时不触发重组。
+    val swipeUpProgress = remember { mutableFloatStateOf(0f) } // 0..1
+    val swipeUpDragPx = remember { mutableFloatStateOf(0f) }   // 当前向上拖拽像素
+    val swipeScope = rememberCoroutineScope()
+    val swipeLocked = remember { mutableStateOf(false) }      // 收尾动画期间不再响应手势
 
     // 首次定位只允许执行一次：此前 LaunchedEffect(active, albums.size) 在
     // 「从专辑详情返回专辑流」时也会重新触发 —— 把用户硬拽回当前播放专辑，
@@ -248,6 +262,12 @@ fun AlbumCoverFlow(
 
     // 进入专辑流：先定位到「当前正在播放」的专辑（无任何展开动画，直接呈现）
     LaunchedEffect(active, albums.size) {
+        if (active) {
+            // 每次进入专辑流都把上滑状态复位，避免上次动画残留
+            swipeUpProgress.floatValue = 0f
+            swipeUpDragPx.floatValue = 0f
+            swipeLocked.value = false
+        }
         if (!active || albums.isEmpty()) return@LaunchedEffect
         // 从专辑详情返回（active 再次变 true）绝不重新定位，
         // 用户停在哪张专辑就留在哪张 —— 否则就是"返回时突然乱跳"。
@@ -303,7 +323,7 @@ fun AlbumCoverFlow(
             return@Box
         }
 
-        var dragDownAcc by remember { mutableFloatStateOf(0f) }
+        var dragAcc by remember { mutableFloatStateOf(0f) }
 
         val listState = state?.lazyListState
 
@@ -352,13 +372,74 @@ fun AlbumCoverFlow(
                     }
                 }
                 .pointerInput(Unit) {
+                    val downThreshold = with(density) { 60.dp.toPx() }
+                    val upThreshold = with(density) { 72.dp.toPx() }
                     detectVerticalDragGestures(
-                        onDragStart = { dragDownAcc = 0f },
-                        onDragEnd = {
-                            val threshold = with(density) { 60.dp.toPx() }
-                            if (dragDownAcc >= threshold) onBack()
+                        onDragStart = {
+                            if (!swipeLocked.value) {
+                                dragAcc = 0f
+                                swipeUpDragPx.floatValue = 0f
+                            }
                         },
-                    ) { _, dragAmount -> dragDownAcc += dragAmount }
+                        onDragEnd = {
+                            if (!swipeLocked.value) {
+                                when {
+                                    dragAcc >= downThreshold -> onBack()
+                                    -dragAcc >= upThreshold -> {
+                                        // 上滑过阈值：补完翻转/放大/模糊成背景的动画，然后播放整张专辑
+                                        swipeLocked.value = true
+                                        swipeScope.launch {
+                                            animate(
+                                                swipeUpProgress.floatValue, 1f,
+                                                animationSpec = tween(durationMillis = 200, easing = LinearEasing),
+                                            ) { v, _ -> swipeUpProgress.floatValue = v }
+                                            val list = albumsHolder.value
+                                            val ac = list.size
+                                            val album = if (ac > 0) {
+                                                val r = ((centeredIndex.value - cloneHolder.value) % ac + ac) % ac
+                                                list.getOrNull(r)
+                                            } else null
+                                            if (album != null) onSwipeUpPlay(album)
+                                        }
+                                    }
+                                    else -> {
+                                        // 未过阈值：回弹复位
+                                        swipeScope.launch {
+                                            animate(
+                                                swipeUpProgress.floatValue, 0f,
+                                                animationSpec = tween(durationMillis = 160, easing = LinearEasing),
+                                            ) { v, _ -> swipeUpProgress.floatValue = v }
+                                            swipeUpDragPx.floatValue = 0f
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        onDragCancel = {
+                            if (!swipeLocked.value) {
+                                swipeScope.launch {
+                                    animate(
+                                        swipeUpProgress.floatValue, 0f,
+                                        animationSpec = tween(durationMillis = 160, easing = LinearEasing),
+                                    ) { v, _ -> swipeUpProgress.floatValue = v }
+                                    swipeUpDragPx.floatValue = 0f
+                                }
+                            }
+                        },
+                    ) { change, dragAmount ->
+                        if (!swipeLocked.value) {
+                            dragAcc += dragAmount
+                            if (dragAcc < 0f) {
+                                // 上滑：卡片跟手翻转 + 放大 + 模糊（进度 0..1）
+                                swipeUpDragPx.floatValue = -dragAcc
+                                swipeUpProgress.floatValue = (-dragAcc / upThreshold).coerceIn(0f, 1f)
+                                change.consume()
+                            } else {
+                                swipeUpDragPx.floatValue = 0f
+                                swipeUpProgress.floatValue = 0f
+                            }
+                        }
+                    }
                 }
         ) {
             CoverFlow(
@@ -390,23 +471,51 @@ fun AlbumCoverFlow(
                         modifier = Modifier
                             .fillMaxSize()
                             .graphicsLayer {
-                                val active = animActive.value
-                                if (!active) {
-                                    alpha = 1f
-                                    scaleX = 1f
-                                    scaleY = 1f
-                                } else {
+                                // 展开动画（v1.74 恢复）：alpha/scale 在绘制阶段计算，动画每帧只重绘不重组
+                                var a = 1f
+                                var sc = 1f
+                                if (animActive.value) {
                                     val start = startContentIdx.value
-                                    val isCenter = c == start
-                                    val appear = if (isCenter) 1f else {
+                                    val isCenterAnim = c == start
+                                    val appear = if (isCenterAnim) 1f else {
                                         val dist = abs(c - start).toFloat()
                                         (animProgress.value * 5.5f - dist).coerceIn(0f, 1f)
                                     }
-                                    val sc = if (isCenter) 1f else 0.45f + 0.55f * appear
-                                    alpha = appear
-                                    scaleX = sc
-                                    scaleY = sc
+                                    a = appear
+                                    sc = if (isCenterAnim) 1f else 0.45f + 0.55f * appear
                                 }
+                                // 上滑播放整张专辑（v1.77）：中心卡片跟手向上翻转 + 放大 + 模糊成背景，
+                                // 其余卡片随进度淡出
+                                val up = swipeUpProgress.floatValue
+                                val isCenteredCard = c == centeredIndex.value
+                                if (up > 0.001f) {
+                                    if (isCenteredCard) {
+                                        val dn = this.density
+                                        rotationX = -78f * up
+                                        translationY = -swipeUpDragPx.floatValue * 0.5f
+                                        cameraDistance = 14f * dn
+                                        sc *= 1f + 0.9f * up
+                                        if (Build.VERSION.SDK_INT >= 31) {
+                                            val r = up * 26f * dn
+                                            if (r > 0.6f) {
+                                                renderEffect = RenderEffect
+                                                    .createBlurEffect(r, r, Shader.TileMode.CLAMP)
+                                                    .asComposeRenderEffect()
+                                            } else {
+                                                renderEffect = null
+                                            }
+                                        }
+                                    } else {
+                                        a *= (1f - 0.9f * up).coerceIn(0f, 1f)
+                                    }
+                                } else {
+                                    rotationX = 0f
+                                    translationY = 0f
+                                    renderEffect = null
+                                }
+                                alpha = a
+                                scaleX = sc
+                                scaleY = sc
                             }
                     ) {
                         albums.getOrNull(real)?.let { AlbumArtContent(album = it) }
@@ -424,7 +533,9 @@ fun AlbumCoverFlow(
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(bottom = 14.dp, start = 10.dp, end = 10.dp),
+                .padding(bottom = 14.dp, start = 10.dp, end = 10.dp)
+                // 上滑时底部信息随卡片翻起一起淡出
+                .graphicsLayer { alpha = (1f - swipeUpProgress.floatValue).coerceIn(0f, 1f) },
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -450,7 +561,7 @@ fun AlbumCoverFlow(
                 style = TextStyle(shadow = nameShadow),
             )
             Text(
-                text = currentAlbum?.let { "${it.trackCount} 首 · 点按打开" } ?: "",
+                text = currentAlbum?.let { "${it.trackCount} 首 · 点按 / 上滑播放" } ?: "",
                 fontSize = 9.sp,
                 maxLines = 1,
                 textAlign = TextAlign.Center,

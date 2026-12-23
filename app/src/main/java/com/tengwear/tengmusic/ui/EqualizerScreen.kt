@@ -242,15 +242,18 @@ fun AudioSettingsScreen(
                         )
                     }
 
-                    // 专辑流展开动画开关（v1.74）：关掉后打开专辑流直接呈现，更省性能
+                    // 界面动画开关（v1.74 起；v1.77 同时控制波浪进度条自转/波幅过渡与专辑流展开）
                     item {
                         SwitchButton(
                             checked = flowAnimEnabled,
                             onCheckedChange = { vm.setFlowAnimEnabled(it) },
                             modifier = Modifier.fillMaxWidth(),
-                            label = { Text("专辑流展开动画", fontSize = 11.sp) },
+                            label = { Text("动画效果", fontSize = 11.sp) },
                             secondaryLabel = {
-                                Text(if (flowAnimEnabled) "打开时从中间向两边展开" else "已关闭（直接呈现）", fontSize = 9.sp)
+                                Text(
+                                    if (flowAnimEnabled) "波浪进度条转动 · 专辑流展开" else "已关闭（更省电）",
+                                    fontSize = 9.sp,
+                                )
                             },
                             colors = accentSwitchColors(accent),
                         )

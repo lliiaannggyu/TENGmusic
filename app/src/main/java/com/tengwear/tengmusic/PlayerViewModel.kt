@@ -1350,6 +1350,17 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         selectTrack(globalIndex)
     }
 
+    /**
+     * 播放整张专辑（v1.77，专辑流上滑手势用）：
+     * 播放队列 = 该专辑的全部曲目（按专辑内顺序，不混入其它专辑），从第一首开始。
+     */
+    fun playAlbumAll(album: Album) {
+        val items = album.trackIndices.mapNotNull { _tracks.value.getOrNull(it) }
+        if (items.isEmpty()) return
+        playItems(items)
+        _queueIsAll.value = false
+    }
+
     // ---------------- 归类（智能列表） ----------------
 
     /** 新增自定义类别（系统键盘命名后调用） */
