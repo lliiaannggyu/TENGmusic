@@ -1023,49 +1023,90 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         _musicSources.value = SettingsRepository.getMusicSources(getApplication())
     }
 
+    /** 在线歌曲异步任务代号：换歌/退出在线模式后，旧任务的歌词/主色结果直接丢弃（v1.78） */
+    private var onlinePlayToken = 0
+
+    /**
+     * 解析在线歌曲的可播放直链（v1.78）：
+     * - LX 脚本音源（内置搜索=酷我）：先取酷我 320k MP3（快、完整、体积正常），
+     *   拿不到（受限/VIP/非酷我曲目）再回退脚本解析（128k）；
+     * - REST 音源：沿用网易云兼容接口。
+     */
+    private suspend fun resolveOnlineAudioUrl(song: OnlineSong, source: MusicSource): String {
+        if (source.isLxScript) {
+            OnlineMusicApi.kwHighQualityUrl(song.id, song.durationMs)?.let { return it }
+            return LxSource.musicUrl(
+                scriptUrl = source.baseUrl,
+                songmid = song.id,
+                name = song.title,
+                singer = song.artist,
+            )
+        }
+        return OnlineMusicApi.playUrl(source.baseUrl, song.id)
+    }
+
     /**
      * 在线即播（v1.76）：解析出音频直链后直接交给 ExoPlayer 流式播放，
      * 不再下载、不写入 MediaStore、不重扫曲库。
      *
-     * 用一首临时 Track（uri=HTTP 直链，id=-2 与本地/一起听区分）承载当前曲目，
-     * 并置 _onlineMode=true 让 poll() 不用队列下标把它反查回本地列表。
-     * 用户在本地曲库点任意歌曲（selectTrack/playItems）或进入一起听时会自动退出该模式。
+     * v1.78：封面/歌词/主色同步补齐（在线曲目没有本地文件可查）：
+     *  - Track.coverUrl = 搜索结果的封面地址 → 播放器封面 + 模糊背景 + 通知栏图
+     *  - 歌词走音源接口（酷我 lrclist / 网易云兼容 /lyric）异步填充
+     *  - 解析期间先把临时曲目（带封面/歌名）显示到播放器页，点歌即跳转后立刻有反馈
      */
     fun playOnlineSong(song: OnlineSong, source: MusicSource) {
+        val token = ++onlinePlayToken
+        val pendingTrack = Track(
+            id = -2L,
+            title = song.title,
+            artist = song.artist,
+            album = song.album,
+            albumId = -2L,
+            duration = song.durationMs,
+            displayName = song.title,
+            uri = Uri.EMPTY,
+            coverUrl = song.coverUrl,
+        )
+        // 先切到播放器状态（封面/歌名立即可见），解析在后台进行
+        _onlineMode.value = true
+        activeQueueIds = null
+        _currentIndex.value = -1
+        _currentTrack.value = pendingTrack
+        _lyrics.value = emptyList()
+        _lyricIndex.value = -1
+        _albumColor.value = null
+        recomputeLyricColor()
         _coverMessage.value = "正在获取在线链接：${song.title}"
+
+        // 封面主色（封面已到手，异步算；与直链解析并行）
+        if (!song.coverUrl.isNullOrBlank()) {
+            viewModelScope.launch(Dispatchers.IO) {
+                val color = computeAlbumColor(Uri.parse(song.coverUrl))
+                if (token == onlinePlayToken && _onlineMode.value) {
+                    _albumColor.value = color
+                    recomputeLyricColor()
+                }
+            }
+        }
+        // 歌词（音源接口异步拉取，不阻塞起播）
+        viewModelScope.launch(Dispatchers.IO) {
+            val text = OnlineMusicApi.fetchLyricsText(song, source.isLxScript, source.baseUrl)
+            if (token != onlinePlayToken || !_onlineMode.value) return@launch
+            _lyrics.value = text?.let { LrcParser.parse(it) } ?: emptyList()
+            _lyricIndex.value = -1
+        }
+
+        // 解析直链 → 交给 ExoPlayer 流式播放
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val audioUrl = if (source.isLxScript) {
-                    _coverMessage.value = "正在解析音源脚本：${song.title}"
-                    LxSource.musicUrl(
-                        scriptUrl = source.baseUrl,
-                        songmid = song.id,
-                        name = song.title,
-                        singer = song.artist,
-                    )
-                } else {
-                    OnlineMusicApi.playUrl(source.baseUrl, song.id)
-                }
+                if (source.isLxScript) _coverMessage.value = "正在解析音源脚本：${song.title}"
+                val audioUrl = resolveOnlineAudioUrl(song, source)
+                if (token != onlinePlayToken) return@launch
                 if (audioUrl.isBlank()) throw java.io.IOException("音源没有返回播放直链")
-                val onlineTrack = Track(
-                    id = -2L,
-                    title = song.title,
-                    artist = song.artist,
-                    album = song.album,
-                    albumId = -2L,
-                    duration = song.durationMs,
-                    displayName = song.title,
-                    uri = Uri.parse(audioUrl),
-                )
+                val onlineTrack = pendingTrack.copy(uri = Uri.parse(audioUrl))
                 withContext(Dispatchers.Main) {
-                    _onlineMode.value = true
-                    activeQueueIds = null
-                    _currentIndex.value = -1
+                    if (token != onlinePlayToken) return@withContext
                     _currentTrack.value = onlineTrack
-                    _lyrics.value = emptyList()
-                    _lyricIndex.value = -1
-                    _albumColor.value = null
-                    recomputeLyricColor()
                     val item = MediaItem.Builder()
                         .setUri(audioUrl)
                         .setMediaMetadata(
@@ -1073,10 +1114,11 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                                 .setTitle(song.title)
                                 .setArtist(song.artist)
                                 .setAlbumTitle(song.album)
+                                .apply { song.coverUrl?.let { setArtworkUri(Uri.parse(it)) } }
                                 .build()
                         )
                         .build()
-                    val playOnline = { c: androidx.media3.session.MediaController ->
+                    val playOnline = { c: MediaController ->
                         c.setMediaItems(listOf(item), 0, 0L)
                         c.play()
                     }
@@ -1089,7 +1131,13 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                     _coverMessage.value = "在线播放：${song.title}"
                 }
             } catch (t: Throwable) {
-                _coverMessage.value = "在线播放失败：${t.message ?: t.javaClass.simpleName}"
+                if (token != onlinePlayToken) return@launch
+                withContext(Dispatchers.Main) {
+                    // 解析失败：退出在线模式，恢复本地当前曲目显示
+                    _onlineMode.value = false
+                    _currentTrack.value = _tracks.value.getOrNull(_currentIndex.value)
+                    _coverMessage.value = "在线播放失败：${t.message ?: t.javaClass.simpleName}"
+                }
             }
         }
     }
@@ -1097,46 +1145,152 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     /**
      * 下载在线搜索到的歌曲进本地曲库，成功后自动用原播放器播放：
      * 音源取播放直链 → 写入公共 Music/TENGMUSIC（MediaStore/扫描入库）→ 重扫曲库 → selectTrack 播放。
-     * 进度通过 coverMessage 透出（下载页与封面工具共用同一提示条）。
+     * v1.78：下载时一并保存封面（写 ID3 + 私有目录缓存）与歌词（同名 .lrc），
+     * 下载完即可显示封面/歌词；并校验实际时长，避免静默下到试听片段。
      */
     fun downloadOnlineSong(song: OnlineSong, source: MusicSource) {
         _coverMessage.value = "正在获取链接：${song.title}"
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val audioUrl = if (source.isLxScript) {
-                    _coverMessage.value = "正在解析音源脚本：${song.title}"
-                    LxSource.musicUrl(
-                        scriptUrl = source.baseUrl,
-                        songmid = song.id,
-                        name = song.title,
-                        singer = song.artist,
-                    )
-                } else {
-                    OnlineMusicApi.playUrl(source.baseUrl, song.id)
-                }
+                val audioUrl = resolveOnlineAudioUrl(song, source)
                 _coverMessage.value = "正在下载：${song.title}"
                 val newId = saveOnlineSong(getApplication(), song, audioUrl) { got ->
                     val mb = got / (1024 * 1024)
                     if (mb > 0) _coverMessage.value = "正在下载：${song.title}（${mb}MB）"
                 }
+                val baseName = onlineFileName(song).substringBeforeLast('.')
+                val audioUri = onlineAudioUri(getApplication(), song, newId)
+
+                // 封面：抓图并写进 MP3 的 ID3，同时在私有目录缓存一份（播放器优先读缓存）
+                val coverBytes = song.coverUrl?.let { OnlineMusicApi.fetchBytes(it) }
+                if (coverBytes != null && coverBytes.isNotEmpty()) {
+                    runCatching {
+                        val dir = java.io.File(getApplication<Application>().filesDir, "covers").apply { mkdirs() }
+                        java.io.File(dir, "$baseName.jpg").writeBytes(coverBytes)
+                    }
+                    audioUri?.let { u ->
+                        runCatching {
+                            Id3Tag.writeCoverArt(
+                                getApplication(), u, coverBytes, "image/jpeg",
+                                title = song.title, artist = song.artist, album = song.album,
+                            )
+                        }
+                    }
+                }
+
+                // 歌词：拉 LRC 存私有目录同名 .lrc（LyricsRepository 优先读取）；也写一份到媒体库
+                val lrcText = OnlineMusicApi.fetchLyricsText(song, source.isLxScript, source.baseUrl)
+                if (!lrcText.isNullOrBlank()) {
+                    runCatching {
+                        val dir = java.io.File(getApplication<Application>().filesDir, "lyrics").apply { mkdirs() }
+                        java.io.File(dir, "$baseName.lrc").writeText(lrcText, Charsets.UTF_8)
+                    }
+                    runCatching { saveLrcToMediaStore(getApplication(), "$baseName.lrc", lrcText) }
+                }
+
+                // 写入封面后重扫音频文件，刷新系统曲库的元数据/专辑封面
+                rescanAudioFile(getApplication(), song)
+
                 // 同步重扫曲库（不走 refreshLibrary 的异步竞态），定位新歌并用原播放器播放
                 val loaded = AudioRepository.loadTracks(getApplication())
                 _tracks.value = loaded
                 _albums.value = rebuildAlbums(loaded)
-                val baseName = onlineFileName(song).substringBeforeLast('.')
                 var idx = if (newId >= 0) loaded.indexOfFirst { it.id == newId } else -1
                 if (idx < 0) idx = loaded.indexOfFirst { it.displayName.contains(baseName) }
                 if (idx < 0) idx = loaded.indexOfFirst { it.title == song.title }
+                // 校验下载到的实际时长（有些歌曲音源只给试听片段）
+                val warning = audioUri?.let { detectPreviewWarning(getApplication(), it, song) }
                 if (idx >= 0) {
                     withContext(Dispatchers.Main) { selectTrack(idx) }
-                    _coverMessage.value = "已下载：${song.title}，开始播放"
+                    _coverMessage.value = warning ?: "已下载：${song.title}，开始播放"
                 } else {
-                    _coverMessage.value = "已下载：${song.title}（稍后可在曲库看到）"
+                    _coverMessage.value = warning ?: "已下载：${song.title}（稍后可在曲库看到）"
                 }
             } catch (t: Throwable) {
                 _coverMessage.value = "下载失败：${t.message ?: t.javaClass.simpleName}"
             }
         }
+    }
+
+    /** 下载后音频的 Uri（API29+ 用 MediaStore 音频 Uri + id；旧版用公共目录文件） */
+    private fun onlineAudioUri(context: android.content.Context, song: OnlineSong, id: Long): Uri? {
+        if (android.os.Build.VERSION.SDK_INT >= 29 && id >= 0) {
+            return android.content.ContentUris.withAppendedId(
+                android.provider.MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id
+            )
+        }
+        val dir = java.io.File(
+            android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_MUSIC),
+            "TENGMUSIC",
+        )
+        val f = java.io.File(dir, onlineFileName(song))
+        return if (f.exists()) Uri.fromFile(f) else null
+    }
+
+    /** 读取下载后文件的实际时长，明显短于搜索结果时长（<80%）时返回提示（试听片段） */
+    private fun detectPreviewWarning(context: android.content.Context, uri: Uri, song: OnlineSong): String? {
+        return runCatching {
+            val mmr = android.media.MediaMetadataRetriever()
+            try {
+                mmr.setDataSource(context, uri)
+                val dur = mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)
+                    ?.toLongOrNull() ?: 0L
+                if (song.durationMs > 10_000 && dur in 1..(song.durationMs * 4 / 5)) {
+                    "已下载：${song.title}（音源只提供试听 ${dur / 1000}s，完整曲目建议换其他音源）"
+                } else null
+            } finally {
+                mmr.release()
+            }
+        }.getOrNull()
+    }
+
+    /** 写入一份 .lrc 到媒体库同目录（失败不影响主流程） */
+    private fun saveLrcToMediaStore(context: android.content.Context, lrcName: String, text: String) {
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            val cr = context.contentResolver
+            val values = android.content.ContentValues().apply {
+                put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, lrcName)
+                put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "text/plain")
+                put(
+                    android.provider.MediaStore.MediaColumns.RELATIVE_PATH,
+                    android.os.Environment.DIRECTORY_MUSIC + "/TENGMUSIC",
+                )
+                put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val collection = android.provider.MediaStore.Files.getContentUri("external")
+            val uri = cr.insert(collection, values) ?: return
+            cr.openOutputStream(uri)?.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+            values.clear(); values.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0)
+            cr.update(uri, values, null, null)
+        } else {
+            val dir = java.io.File(
+                android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_MUSIC),
+                "TENGMUSIC",
+            )
+            if (!dir.exists()) dir.mkdirs()
+            val f = java.io.File(dir, lrcName)
+            f.writeText(text, Charsets.UTF_8)
+            android.media.MediaScannerConnection.scanFile(
+                context, arrayOf(f.absolutePath), arrayOf("text/plain"), null
+            )
+        }
+    }
+
+    /** 写 ID3 后重扫音频文件，刷新系统曲库里的封面/元数据（拿绝对路径；文件不存在则跳过） */
+    private fun rescanAudioFile(context: android.content.Context, song: OnlineSong) {
+        val path = java.io.File(
+            java.io.File(
+                android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_MUSIC),
+                "TENGMUSIC",
+            ),
+            onlineFileName(song),
+        ).absolutePath
+        if (!java.io.File(path).exists()) return
+        val latch = java.util.concurrent.CountDownLatch(1)
+        android.media.MediaScannerConnection.scanFile(
+            context, arrayOf(path), arrayOf("audio/mpeg")
+        ) { _, _ -> latch.countDown() }
+        latch.await(3, java.util.concurrent.TimeUnit.SECONDS)
     }
 
     /** 下载文件的落盘名（歌名含非法字符时替换为 _） */

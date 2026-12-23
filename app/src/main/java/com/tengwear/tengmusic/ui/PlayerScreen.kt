@@ -91,6 +91,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -153,7 +154,10 @@ fun WearPlayerScreen(
     val playerSkin by vm.playerSkin.collectAsState()
     // 界面动画开关（v1.74 起；v1.77 同时控制波浪进度条自转/波幅过渡）
     val animEnabled by vm.flowAnimEnabled.collectAsState()
-    val current = tracks.getOrNull(index)
+    // v1.78：在线播放/一起听时当前曲目不在本地 tracks 列表里（index=-1），
+    // 要回退到 vm.currentTrack 才能显示封面/标题（此前在线播放一直拿不到 current）
+    val currentTrack by vm.currentTrack.collectAsState()
+    val current = tracks.getOrNull(index) ?: currentTrack
     val progress = if (duration > 0) position.toFloat() / duration.toFloat() else 0f
 
     val animatedProgress by animateFloatAsState(
@@ -232,6 +236,35 @@ fun WearPlayerScreen(
                     )
                 ),
         )
+
+        // 在线加载/下载提示（v1.78）：点在线歌曲跳回本页后显示「正在获取在线链接…」，
+        // 起播/失败都会更新，停留几秒自动消失
+        val coverMsg by vm.coverMessage.collectAsState()
+        LaunchedEffect(active, coverMsg) {
+            if (active && coverMsg != null) {
+                delay(3500)
+                vm.clearCoverMessage()
+            }
+        }
+        if (coverMsg != null) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 18.dp)
+                    .background(Color(0x99000000), RoundedCornerShape(percent = 50)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = coverMsg!!,
+                    fontSize = 8.sp,
+                    color = Color.White,
+                    maxLines = 2,
+                    textAlign = TextAlign.Center,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                )
+            }
+        }
 
         // 2) 圆形安全区：v2 皮肤引擎 or 默认布局
         if (playerSkin != null) {

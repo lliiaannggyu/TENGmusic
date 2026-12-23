@@ -9,6 +9,13 @@ object LyricsRepository {
 
     fun loadLyrics(context: Context, track: Track): List<LrcLine> {
         val base = track.displayName.substringBeforeLast('.')
+        // 在线下载时缓存的歌词（私有目录 lyrics/<文件名>.lrc，v1.78）：最优先、无需存储权限
+        val cached = java.io.File(java.io.File(context.filesDir, "lyrics"), "$base.lrc")
+        if (cached.exists()) {
+            runCatching {
+                return LrcParser.parse(cached.readText(Charsets.UTF_8))
+            }
+        }
         val uri = MediaStore.Files.getContentUri("external")
         val projection = arrayOf(
             MediaStore.Files.FileColumns._ID,

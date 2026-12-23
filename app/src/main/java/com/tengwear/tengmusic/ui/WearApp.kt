@@ -201,6 +201,8 @@ fun WearMusicApp(vm: PlayerViewModel) {
                         2 -> OnlineSearchScreen(
                             vm = vm,
                             active = currentPage == 2 && !showAlbumFlow,
+                            // 点歌即跳转到播放器页（v1.78）
+                            onPlayRequested = { scope.launch { pager.scrollToPage(0) } },
                         )
                         else -> AudioSettingsScreen(
                             vm = vm,

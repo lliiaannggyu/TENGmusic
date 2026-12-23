@@ -15,6 +15,8 @@ data class OnlineSong(
     val artist: String,
     val album: String,
     val durationMs: Long,
+    /** 专辑封面地址（v1.78：酷我封面 / 网易云兼容接口 picUrl） */
+    val coverUrl: String? = null,
 ) {
     val durationText: String
         get() {
@@ -50,6 +52,7 @@ object OnlineMusicApi {
     fun playUrl(baseUrl: String, id: String): String {
         val base = trimBase(baseUrl)
         val candidates = listOf(
+            base + "/song/url/v1?id=" + enc(id) + "&level=exhigh",
             base + "/song/url/v1?id=" + enc(id) + "&level=standard",
             base + "/song/url?id=" + enc(id),
             base + "/song/url/v1?id=" + enc(id),
@@ -120,6 +123,7 @@ object OnlineMusicApi {
                     artist = cleanKwText(o.optString("ARTIST", "")),
                     album = cleanKwText(o.optString("ALBUM", "")),
                     durationMs = dur * 1000L,
+                    coverUrl = kwCoverUrl(o.optString("web_albumpic_short", "")),
                 )
             )
         }
@@ -127,12 +131,110 @@ object OnlineMusicApi {
         return list
     }
 
+    /**
+     * 酷我 320k MP3 直链（v1.78）：LX 脚本（m-api.ceseet.me）只返回 128k，下载体积太小；
+     * 内置搜索走的就是酷我 rid，直接用酷我公开转换接口取 320k。
+     * 校验：返回码 200、bitrate>=320、format=mp3，且时长不能明显短于歌曲时长（挡掉试听片段）。
+     */
+    fun kwHighQualityUrl(rid: String, expectedDurationMs: Long = 0L): String? {
+        if (rid.isBlank()) return null
+        val url = "https://nmobi.kuwo.cn/mobi.s?f=web&type=convert_url_with_sign&br=320kmp3&rid=" +
+            enc(rid) + "&source=kwplayercar_ar_6.0.0.9_B_jiakong_vh.apk&user=7e09dbb97053f47e"
+        val text = httpText(url, 8000) ?: return null
+        return try {
+            val root = JSONObject(text)
+            if (root.optInt("code", 0) != 200) return null
+            val data = root.optJSONObject("data") ?: return null
+            val link = data.optString("url", "")
+            if (!link.startsWith("http")) return null
+            val dur = data.optInt("duration", 0)
+            if (expectedDurationMs > 5000 && dur > 0 && dur * 1000L < expectedDurationMs * 4 / 5) return null
+            if (data.optInt("bitrate", 0) < 320) return null
+            val fmt = data.optString("format", "")
+            if (fmt.isNotEmpty() && !fmt.equals("mp3", true)) return null
+            link
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /** 酷我搜索结果的相对封面路径（如 120/s4s11/...jpg）→ 500 尺寸封面地址 */
+    private fun kwCoverUrl(short: String): String? {
+        val s = short.trim()
+        if (s.isEmpty()) return null
+        val path = s.replaceFirst(Regex("^\\d+/"), "500/")
+        val full = if (path.startsWith("http")) path else "https://img4.kuwo.cn/star/albumcover/$path"
+        return full
+    }
+
+    /**
+     * 取歌词原文（LRC 文本）：LX 音源走酷我歌词接口（song.id 为酷我 rid），
+     * REST 音源走网易云兼容接口 /lyric?id=。失败返回 null。
+     */
+    fun fetchLyricsText(song: OnlineSong, isLx: Boolean, baseUrl: String): String? {
+        return try {
+            if (isLx) {
+                val text = httpText("https://m.kuwo.cn/newh5/singles/songinfoandlrc?musicId=" + enc(song.id), 8000)
+                    ?: return null
+                parseKwLrcJson(text)
+            } else {
+                val text = httpText(trimBase(baseUrl) + "/lyric?id=" + enc(song.id), 8000) ?: return null
+                val root = JSONObject(text)
+                root.optJSONObject("lrc")?.optString("lyric", "")?.ifBlank { null }
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /** 酷我 lrclist JSON → 标准 LRC 文本 */
+    private fun parseKwLrcJson(text: String): String? {
+        val arr = try {
+            JSONObject(text).optJSONObject("data")?.optJSONArray("lrclist")
+        } catch (_: Throwable) {
+            null
+        } ?: return null
+        val sb = StringBuilder()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val sec = o.optString("time", "").toDoubleOrNull() ?: continue
+            val lyric = cleanKwText(o.optString("lineLyric", ""))
+            val totalMs = (sec * 1000).toLong().coerceAtLeast(0L)
+            val mm = totalMs / 60000
+            val ss = totalMs / 1000 % 60
+            val xx = totalMs % 1000 / 10
+            sb.append(String.format(java.util.Locale.US, "[%02d:%02d.%02d]%s", mm, ss, xx, lyric)).append('\n')
+        }
+        return sb.toString().ifBlank { null }
+    }
+
+    /** 下载任意 URL 的字节（封面图片等）；失败返回 null */
+    fun fetchBytes(url: String, timeoutMs: Int = 10000): ByteArray? = try {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        try {
+            conn.connectTimeout = timeoutMs
+            conn.readTimeout = timeoutMs
+            conn.instanceFollowRedirects = true
+            conn.setRequestProperty("User-Agent", UA)
+            if (conn.responseCode in 200..299) {
+                conn.inputStream.use { it.readBytes() }
+            } else null
+        } finally {
+            conn.disconnect()
+        }
+    } catch (_: Throwable) {
+        null
+    }
+
     private fun cleanKwText(s: String): String = s
         .replace("&nbsp;", " ")
         .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
         .replace("&#039;", "'")
+        .replace("&#39;", "'")
         .trim()
 
     /** 抓取任意文本内容（导入音源时探测是否为 LX 脚本用）；失败返回 null */
@@ -210,6 +312,7 @@ object OnlineMusicApi {
                     durationMs = o.optLong("duration", 0L).takeIf { it > 0 }
                         ?: o.optLong("durationMs", 0L).takeIf { it > 0 }
                         ?: o.optLong("dt", 0L),
+                    coverUrl = coverOf(o),
                 )
             )
         }
@@ -236,6 +339,17 @@ object OnlineMusicApi {
             if (n.isNotBlank()) return n
         }
         return o.optString("album", "").ifBlank { o.optString("albumName", "") }
+    }
+
+    /** 网易云兼容结构的封面：al.picUrl / album.picUrl / picUrl / cover */
+    private fun coverOf(o: JSONObject): String? {
+        fun pick(u: String?) = u?.trim()?.takeIf { it.startsWith("http") }
+        pick(o.optJSONObject("al")?.optString("picUrl"))?.let { return it }
+        pick(o.optJSONObject("album")?.optString("picUrl"))?.let { return it }
+        pick(o.optString("picUrl"))?.let { return it }
+        pick(o.optString("cover"))?.let { return it }
+        pick(o.optString("coverUrl"))?.let { return it }
+        return null
     }
 
     private fun parsePlayUrl(text: String): String? = try {

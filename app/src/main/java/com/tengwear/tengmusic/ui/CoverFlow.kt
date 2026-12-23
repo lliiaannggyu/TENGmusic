@@ -147,11 +147,11 @@ fun AlbumCoverFlow(
     // 定位/回环跳转期间抑制「兜底归位」，否则会把刚定位好的列表又拽回去
     val suppressSnapUntil = remember { mutableStateOf(0L) }
 
-    // ===== 上滑播放整张专辑（v1.77）=====
-    // 手指上滑时：中心专辑卡片跟手向上翻转（rotationX）+ 放大 + 逐渐模糊成背景；
-    // 松手过阈值 → 动画补完并回调 onSwipeUpPlay(album)；未过阈值 → 回弹复位。
-    // 进度/位移用 draw 阶段读取的 state，拖动时不触发重组。
-    val swipeUpProgress = remember { mutableFloatStateOf(0f) } // 0..1
+    // ===== 上滑播放整张专辑（v1.77 / v1.78 拆两阶段）=====
+    // 阶段1（跟手）：中心专辑向上翻转（rotationX）；
+    // 过阈值松手后先把翻转补完，再进入阶段2：放大 + 模糊成背景 → 回调 onSwipeUpPlay(album)。
+    val swipeUpProgress = remember { mutableFloatStateOf(0f) } // 0..1 翻转进度
+    val swipeUpStage2 = remember { mutableFloatStateOf(0f) }   // 0..1 放大+模糊进度
     val swipeUpDragPx = remember { mutableFloatStateOf(0f) }   // 当前向上拖拽像素
     val swipeScope = rememberCoroutineScope()
     val swipeLocked = remember { mutableStateOf(false) }      // 收尾动画期间不再响应手势
@@ -379,6 +379,7 @@ fun AlbumCoverFlow(
                             if (!swipeLocked.value) {
                                 dragAcc = 0f
                                 swipeUpDragPx.floatValue = 0f
+                                swipeUpStage2.floatValue = 0f
                             }
                         },
                         onDragEnd = {
@@ -386,13 +387,22 @@ fun AlbumCoverFlow(
                                 when {
                                     dragAcc >= downThreshold -> onBack()
                                     -dragAcc >= upThreshold -> {
-                                        // 上滑过阈值：补完翻转/放大/模糊成背景的动画，然后播放整张专辑
+                                        // 上滑过阈值（v1.78）：先把翻转补完，再放大 + 模糊成背景，最后播放整张专辑
                                         swipeLocked.value = true
                                         swipeScope.launch {
+                                            val cur = swipeUpProgress.floatValue
+                                            if (cur < 1f) {
+                                                val ms = (160 * (1f - cur)).toInt().coerceAtLeast(60)
+                                                animate(
+                                                    cur, 1f,
+                                                    animationSpec = tween(durationMillis = ms, easing = LinearEasing),
+                                                ) { v, _ -> swipeUpProgress.floatValue = v }
+                                            }
+                                            // 翻转完成后才进入第二段：放大 + 模糊
                                             animate(
-                                                swipeUpProgress.floatValue, 1f,
-                                                animationSpec = tween(durationMillis = 200, easing = LinearEasing),
-                                            ) { v, _ -> swipeUpProgress.floatValue = v }
+                                                swipeUpStage2.floatValue, 1f,
+                                                animationSpec = tween(durationMillis = 260, easing = LinearEasing),
+                                            ) { v, _ -> swipeUpStage2.floatValue = v }
                                             val list = albumsHolder.value
                                             val ac = list.size
                                             val album = if (ac > 0) {
@@ -487,16 +497,19 @@ fun AlbumCoverFlow(
                                 // 上滑播放整张专辑（v1.77）：中心卡片跟手向上翻转 + 放大 + 模糊成背景，
                                 // 其余卡片随进度淡出
                                 val up = swipeUpProgress.floatValue
+                                val bloom = swipeUpStage2.floatValue
                                 val isCenteredCard = c == centeredIndex.value
-                                if (up > 0.001f) {
+                                if (up > 0.001f || bloom > 0.001f) {
                                     if (isCenteredCard) {
                                         val dn = this.density
+                                        // 阶段1：跟手向上翻转（0..1 走完 -78°）
                                         rotationX = -78f * up
-                                        translationY = -swipeUpDragPx.floatValue * 0.5f
+                                        translationY = -36f * dn * up
                                         cameraDistance = 14f * dn
-                                        sc *= 1f + 0.9f * up
+                                        // 阶段2：翻转完成后才放大 + 模糊成背景
+                                        sc *= 1f + 0.9f * bloom
                                         if (Build.VERSION.SDK_INT >= 31) {
-                                            val r = up * 26f * dn
+                                            val r = bloom * 26f * dn
                                             if (r > 0.6f) {
                                                 renderEffect = RenderEffect
                                                     .createBlurEffect(r, r, Shader.TileMode.CLAMP)
@@ -506,7 +519,8 @@ fun AlbumCoverFlow(
                                             }
                                         }
                                     } else {
-                                        a *= (1f - 0.9f * up).coerceIn(0f, 1f)
+                                        // 其余卡片在「放大+模糊」阶段淡出（翻转阶段保持不变）
+                                        a *= (1f - 0.9f * bloom).coerceIn(0f, 1f)
                                     }
                                 } else {
                                     rotationX = 0f
@@ -534,8 +548,8 @@ fun AlbumCoverFlow(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(bottom = 14.dp, start = 10.dp, end = 10.dp)
-                // 上滑时底部信息随卡片翻起一起淡出
-                .graphicsLayer { alpha = (1f - swipeUpProgress.floatValue).coerceIn(0f, 1f) },
+                // 上滑时底部信息随卡片翻起一起淡出（阶段2）
+                .graphicsLayer { alpha = (1f - swipeUpStage2.floatValue).coerceIn(0f, 1f) },
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {

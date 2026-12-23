@@ -63,7 +63,12 @@ private fun themeAccentDim(): Color = com.tengwear.tengmusic.AppTheme.withAlpha(
  *   （进度/结果走 vm.coverMessage 提示条，与封面工具共用）
  */
 @Composable
-fun OnlineSearchScreen(vm: PlayerViewModel, active: Boolean) {
+fun OnlineSearchScreen(
+    vm: PlayerViewModel,
+    active: Boolean,
+    /** 点击歌曲后用：立即跳到播放器页（v1.78） */
+    onPlayRequested: () -> Unit = {},
+) {
     val context = LocalContext.current
     val sources by vm.musicSources.collectAsState()
     val message by vm.coverMessage.collectAsState()
@@ -300,8 +305,12 @@ fun OnlineSearchScreen(vm: PlayerViewModel, active: Boolean) {
                 items(results) { song ->
                     Card(
                         onClick = {
-                            // 点击 = 在线即播（v1.76）：解析直链后直接流式播放，不下载
-                            currentSource?.let { vm.playOnlineSong(song, it) }
+                            // 点击 = 在线即播（v1.76）：解析直链后直接流式播放，不下载；
+                            // v1.78：同时立刻跳到播放器页，解析/起播进度显示在播放器顶部
+                            currentSource?.let {
+                                onPlayRequested()
+                                vm.playOnlineSong(song, it)
+                            }
                         },
                         modifier = Modifier.fillMaxWidth(0.94f),
                         shape = RoundedCornerShape(percent = 50),

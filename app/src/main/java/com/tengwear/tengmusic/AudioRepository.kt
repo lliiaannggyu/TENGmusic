@@ -33,8 +33,17 @@ object AudioRepository {
             val albumIdCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM_ID)
             val durCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
             val nameCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.DISPLAY_NAME)
+            // 在线下载时缓存的封面（私有目录 covers/<文件名>.jpg）：命中则优先于系统专辑封面，
+            // 避免系统 albumart 缓存未及时刷新导致刚下载的歌没有封面（v1.78）
+            val coversDir = java.io.File(context.filesDir, "covers")
             while (c.moveToNext()) {
                 val id = c.getLong(idCol)
+                val displayName = c.getString(nameCol) ?: "$id"
+                val base = displayName.substringBeforeLast('.')
+                val cachedCover = java.io.File(coversDir, "$base.jpg")
+                val coverUrl = if (cachedCover.exists()) {
+                    android.net.Uri.fromFile(cachedCover).toString()
+                } else null
                 list.add(
                     Track(
                         id = id,
@@ -43,8 +52,9 @@ object AudioRepository {
                         album = c.getString(albumCol) ?: "",
                         albumId = c.getLong(albumIdCol),
                         duration = c.getLong(durCol),
-                        displayName = c.getString(nameCol) ?: "$id",
-                        uri = ContentUris.withAppendedId(uri, id)
+                        displayName = displayName,
+                        uri = ContentUris.withAppendedId(uri, id),
+                        coverUrl = coverUrl,
                     )
                 )
             }

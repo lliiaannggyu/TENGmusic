@@ -117,7 +117,8 @@ fun SkinPlayerScreen(
     val position by vm.position.collectAsState()
     val duration by vm.duration.collectAsState()
     val playMode by vm.playMode.collectAsState()
-    val current = tracks.getOrNull(index)
+    val currentTrack by vm.currentTrack.collectAsState()
+    val current = tracks.getOrNull(index) ?: currentTrack
     val progress = if (duration > 0) position.toFloat() / duration.toFloat() else 0f
     val animatedProgress by animateFloatAsState(targetValue = progress, label = "skinProgress")
 
