@@ -1054,7 +1054,11 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
      *  - 歌词走音源接口（酷我 lrclist / 网易云兼容 /lyric）异步填充
      *  - 解析期间先把临时曲目（带封面/歌名）显示到播放器页，点歌即跳转后立刻有反馈
      */
-    fun playOnlineSong(song: OnlineSong, source: MusicSource) {
+    fun playOnlineSong(
+        song: OnlineSong,
+        source: MusicSource,
+        onDone: ((Boolean, String) -> Unit)? = null,
+    ) {
         val token = ++onlinePlayToken
         val pendingTrack = Track(
             id = -2L,
@@ -1129,6 +1133,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                         playOnline(c)
                     }
                     _coverMessage.value = "在线播放：${song.title}"
+                    onDone?.invoke(true, "在线播放：${song.title}")
                 }
             } catch (t: Throwable) {
                 if (token != onlinePlayToken) return@launch
@@ -1136,8 +1141,251 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                     // 解析失败：退出在线模式，恢复本地当前曲目显示
                     _onlineMode.value = false
                     _currentTrack.value = _tracks.value.getOrNull(_currentIndex.value)
-                    _coverMessage.value = "在线播放失败：${t.message ?: t.javaClass.simpleName}"
+                    val msg = "在线播放失败：${t.message ?: t.javaClass.simpleName}"
+                    _coverMessage.value = msg
+                    onDone?.invoke(false, msg)
                 }
+            }
+        }
+    }
+
+    // ---------------- 外部语音口令播放（v1.79）----------------
+
+    private fun normalizeForMatch(input: String): String =
+        input.lowercase().replace(Regex("[\\s·・,，.。!！?？、\\-—_~:：;；'\"“”‘’()（）\\[\\]【】《》<>/\\\\]+"), "")
+
+    /** 标题 / 文件名优先，其次歌手 / 专辑，最后多词全命中；返回 0 表示不匹配 */
+    private fun scoreMatch(
+        titleRaw: String,
+        artistRaw: String,
+        albumRaw: String,
+        fileRaw: String,
+        rawQuery: String,
+        qNorm: String,
+    ): Int {
+        val title = normalizeForMatch(titleRaw)
+        val artist = normalizeForMatch(artistRaw)
+        val album = normalizeForMatch(albumRaw)
+        val file = normalizeForMatch(fileRaw.substringBeforeLast('.'))
+        var score = 0
+        if (qNorm.isNotEmpty()) {
+            if (title.isNotEmpty()) {
+                val sTitle = when {
+                    title == qNorm -> 120
+                    title.startsWith(qNorm) -> 105
+                    title.contains(qNorm) -> 95
+                    qNorm.contains(title) && title.length >= 2 -> 88
+                    else -> 0
+                }
+                score = maxOf(score, sTitle)
+            }
+            if (file.isNotEmpty()) {
+                val sFile = when {
+                    file == qNorm -> 118
+                    file.contains(qNorm) -> 90
+                    else -> 0
+                }
+                score = maxOf(score, sFile)
+            }
+            if (score == 0 && artist.isNotEmpty()) {
+                val sArtist = when {
+                    artist == qNorm -> 75
+                    artist.contains(qNorm) -> 70
+                    qNorm.contains(artist) && artist.length >= 2 -> 62
+                    else -> 0
+                }
+                score = maxOf(score, sArtist)
+            }
+            if (score == 0 && album.isNotEmpty()) {
+                val sAlbum = when {
+                    album == qNorm -> 60
+                    album.contains(qNorm) -> 55
+                    qNorm.contains(album) && album.length >= 2 -> 50
+                    else -> 0
+                }
+                score = maxOf(score, sAlbum)
+            }
+            if (score == 0) {
+                // 多词拆分：「周杰伦 晴天」两个词都出现才算命中
+                val tokens = rawQuery.trim()
+                    .split(Regex("\\s+"))
+                    .map { normalizeForMatch(it) }
+                    .filter { it.isNotEmpty() }
+                if (tokens.size > 1) {
+                    val hay = title + artist + album + file
+                    if (tokens.all { hay.contains(it) }) score = 80
+                }
+            }
+        }
+        return score
+    }
+
+    /** 在本地曲库按歌名 / 歌手 / 专辑模糊匹配，返回（全局下标, 曲目）；query 为空则取第一首 */
+    private fun findLocalTrack(query: String): Pair<Int, Track>? {
+        val list = _tracks.value
+        if (list.isEmpty()) return null
+        if (query.isBlank()) return 0 to list[0]
+        val q = normalizeForMatch(query)
+        if (q.isEmpty()) return null
+        var bestIdx = -1
+        var bestScore = 0
+        var bestDist = Int.MAX_VALUE
+        for ((i, t) in list.withIndex()) {
+            val sc = scoreMatch(t.title, t.artist, t.album, t.displayName, query, q)
+            if (sc <= 0) continue
+            val dist = kotlin.math.abs(normalizeForMatch(t.title).length - q.length)
+            if (sc > bestScore || (sc == bestScore && dist < bestDist)) {
+                bestScore = sc
+                bestDist = dist
+                bestIdx = i
+            }
+        }
+        return if (bestIdx >= 0) bestIdx to list[bestIdx] else null
+    }
+
+    /** 与在线搜索页相同的搜索逻辑：LX 脚本音源走内置酷我搜索，REST 兼容接口失败时探测是否其实是脚本 */
+    private suspend fun searchOnlineForVoice(query: String, src: MusicSource): List<OnlineSong> {
+        if (src.isLxScript) return OnlineMusicApi.searchKw(query)
+        return try {
+            OnlineMusicApi.search(src.baseUrl, query)
+        } catch (first: Throwable) {
+            val text = OnlineMusicApi.fetchText(src.baseUrl, 6000)
+            if (text != null && OnlineMusicApi.looksLikeLxScript(text)) {
+                SettingsRepository.updateMusicSourceKind(
+                    getApplication(), src.baseUrl, MusicSource.KIND_LX
+                )
+                refreshMusicSources()
+                OnlineMusicApi.searchKw(query)
+            } else {
+                throw first
+            }
+        }
+    }
+
+    private fun pickBestOnline(results: List<OnlineSong>, query: String): OnlineSong {
+        val q = normalizeForMatch(query)
+        if (q.isEmpty() || results.size == 1) return results.first()
+        var best = results.first()
+        var bestScore = -1
+        for (c in results) {
+            val sc = scoreMatch(c.title, c.artist, c.album, "", query, q)
+            if (sc > bestScore) {
+                bestScore = sc
+                best = c
+            }
+        }
+        return best
+    }
+
+    /**
+     * 外部语音口令「我要听 xxx」（v1.79）：
+     *  1) 先在本地曲库按歌名 / 歌手 / 专辑模糊筛选（auto / local 模式）；
+     *  2) 本地命中 → selectTrack 直接播放，并广播结果；
+     *  3) 本地没有 → 用已配置的第一个在线音源搜索并 playOnlineSong 在线即播；
+     *     搜索/解析/起播/失败每个阶段都会通过 [VoicePlay.notifyResult] 回传调用方。
+     */
+    fun handleVoicePlay(req: VoicePlay.Request) {
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            val query = req.query.trim()
+            val mode = VoicePlay.normalizeMode(req.mode)
+            // 冷启动时曲库可能还在扫描：先等最多 2 秒，避免明明本地有歌却误走在线
+            if (_tracks.value.isEmpty()) {
+                var waited = 0
+                while (_tracks.value.isEmpty() && waited < 2000) {
+                    delay(100)
+                    waited += 100
+                }
+            }
+
+            // 1) 本地筛选
+            if (mode != VoicePlay.MODE_ONLINE) {
+                val local = findLocalTrack(query)
+                if (local != null) {
+                    val (idx, track) = local
+                    selectTrack(idx)
+                    val sub = if (track.artist.isNotBlank()) " - ${track.artist}" else ""
+                    VoicePlay.notifyResult(
+                        app, req, VoicePlay.STAGE_PLAYING, true,
+                        mode = VoicePlay.MODE_LOCAL,
+                        title = track.title, artist = track.artist,
+                        message = "正在播放本地歌曲：${track.title}$sub",
+                    )
+                    return@launch
+                }
+                if (query.isEmpty()) {
+                    VoicePlay.notifyResult(
+                        app, req, VoicePlay.STAGE_ERROR, false,
+                        mode = VoicePlay.MODE_LOCAL,
+                        message = "本地曲库是空的，没法播放",
+                    )
+                    return@launch
+                }
+            }
+            if (mode == VoicePlay.MODE_LOCAL) {
+                VoicePlay.notifyResult(
+                    app, req, VoicePlay.STAGE_ERROR, false,
+                    mode = VoicePlay.MODE_LOCAL,
+                    message = "本地没有找到「$query」",
+                )
+                return@launch
+            }
+
+            // 2) 本地没有 → 在线听歌
+            val src = _musicSources.value.firstOrNull()
+            if (src == null) {
+                VoicePlay.notifyResult(
+                    app, req, VoicePlay.STAGE_ERROR, false,
+                    mode = VoicePlay.MODE_ONLINE,
+                    message = "本地没有找到「$query」，也没有配置在线音源（设置→音源）",
+                )
+                return@launch
+            }
+            VoicePlay.notifyResult(
+                app, req, VoicePlay.STAGE_SEARCHING, true,
+                mode = VoicePlay.MODE_ONLINE,
+                message = "本地没有，正在在线搜索：$query",
+            )
+            try {
+                val results = withContext(Dispatchers.IO) { searchOnlineForVoice(query, src) }
+                if (results.isEmpty()) {
+                    VoicePlay.notifyResult(
+                        app, req, VoicePlay.STAGE_ERROR, false,
+                        mode = VoicePlay.MODE_ONLINE,
+                        message = "本地和在线都没有找到「$query」",
+                    )
+                    return@launch
+                }
+                val best = pickBestOnline(results, query)
+                VoicePlay.notifyResult(
+                    app, req, VoicePlay.STAGE_SEARCHING, true,
+                    mode = VoicePlay.MODE_ONLINE,
+                    title = best.title, artist = best.artist,
+                    message = "找到了《${best.title}》，正在获取播放链接…",
+                )
+                playOnlineSong(best, src) { ok, msg ->
+                    if (ok) {
+                        val sub = if (best.artist.isNotBlank()) " - ${best.artist}" else ""
+                        VoicePlay.notifyResult(
+                            app, req, VoicePlay.STAGE_PLAYING, true,
+                            mode = VoicePlay.MODE_ONLINE,
+                            title = best.title, artist = best.artist,
+                            message = "本地没有，正在在线播放：${best.title}$sub",
+                        )
+                    } else {
+                        VoicePlay.notifyResult(
+                            app, req, VoicePlay.STAGE_ERROR, false,
+                            mode = VoicePlay.MODE_ONLINE,
+                            message = msg,
+                        )
+                    }
+                }
+            } catch (t: Throwable) {
+                VoicePlay.notifyResult(
+                    app, req, VoicePlay.STAGE_ERROR, false,
+                    mode = VoicePlay.MODE_ONLINE,
+                    message = "在线搜索失败：${t.message ?: t.javaClass.simpleName}",
+                )
             }
         }
     }

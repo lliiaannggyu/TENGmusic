@@ -1,6 +1,7 @@
 package com.tengwear.tengmusic
 
 import android.Manifest
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -26,6 +27,9 @@ class MainActivity : ComponentActivity() {
     /** 启动阶段：0 协议 1 主界面（v1.73 起移除登录授权环节） */
     private var stage by mutableStateOf(0)
 
+    /** 尚未同意协议时先暂存的外部语音播放请求（同意后立即提交，不至于丢请求） */
+    private var pendingVoice: VoicePlay.Request? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val prefs = getSharedPreferences("user_prefs", MODE_PRIVATE)
@@ -33,6 +37,10 @@ class MainActivity : ComponentActivity() {
 
         stage = if (eulaAgreed) 1 else 0
         if (stage == 1) startAppServices()
+
+        // 外部语音口令启动（v1.79）：先解析 Intent；已同意协议则直接提交，否则暂存到同意后
+        pendingVoice = VoicePlay.parseIntent(intent)
+        if (stage == 1) flushPendingVoice()
 
         setContent {
             when (stage) {
@@ -42,12 +50,27 @@ class MainActivity : ComponentActivity() {
                         eulaAgreed = true
                         stage = 1
                         startAppServices()
+                        flushPendingVoice()
                     },
                     onDecline = { finishAffinity() },
                 )
                 else -> WearMusicApp(viewModel())
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        // 应用已在运行时再次收到语音播放请求（singleTop）：交给根界面切换/开始播放
+        val req = VoicePlay.parseIntent(intent) ?: return
+        if (stage == 1) VoicePlay.submit(req) else pendingVoice = req
+    }
+
+    private fun flushPendingVoice() {
+        val req = pendingVoice ?: return
+        pendingVoice = null
+        VoicePlay.submit(req)
     }
 
     /** 权限申请 + 局域网服务：仅在使用协议同意后执行 */

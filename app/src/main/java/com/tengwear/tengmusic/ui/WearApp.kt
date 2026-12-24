@@ -40,6 +40,7 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import com.tengwear.tengmusic.Album
 import com.tengwear.tengmusic.PlayerViewModel
+import com.tengwear.tengmusic.VoicePlay
 import com.tengwear.tengmusic.lan.LanManager
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
@@ -90,6 +91,27 @@ fun WearMusicApp(vm: PlayerViewModel) {
                 }
                 LaunchedEffect(pendingListenOffer) {
                     if (pendingListenOffer != null) showListenTogether = true
+                }
+
+                // ===== 外部语音口令播放（v1.79）：直接跳到播放器页并交给 ViewModel 找歌 =====
+                val voiceReq by VoicePlay.pending.collectAsState()
+                LaunchedEffect(voiceReq) {
+                    val req = voiceReq ?: return@LaunchedEffect
+                    VoicePlay.consume()
+                    // 关掉所有覆盖层，回到播放器页（语音点歌的目标页）
+                    showTrackList = false
+                    showAlbumFlow = false
+                    openAlbum = null
+                    showStats = false
+                    showCustomAlbumMgr = false
+                    showThemeManager = false
+                    showFilePicker = false
+                    showCoverTool = false
+                    showLanTransfer = false
+                    showListenTogether = false
+                    pickCoverAlbumId = null
+                    if (pager.currentPage != 0) pager.scrollToPage(0)
+                    vm.handleVoicePlay(req)
                 }
 
                 /** 点歌统一入口：播放 + 歌名飞行 + 播放器模糊出现 + 覆盖层模糊退场 */
