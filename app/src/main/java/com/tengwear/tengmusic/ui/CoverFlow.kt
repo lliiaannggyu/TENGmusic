@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
 import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.AnimationState
@@ -22,6 +23,7 @@ import androidx.compose.foundation.gestures.FlingBehavior
 import androidx.compose.foundation.gestures.ScrollScope
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.rememberScrollableState
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -147,10 +149,10 @@ fun AlbumCoverFlow(
     // 定位/回环跳转期间抑制「兜底归位」，否则会把刚定位好的列表又拽回去
     val suppressSnapUntil = remember { mutableStateOf(0L) }
 
-    // ===== 上滑播放整张专辑（v1.77 / v1.78 拆两阶段）=====
-    // 阶段1（跟手）：中心专辑向上翻转（rotationX）；
-    // 过阈值松手后先把翻转补完，再进入阶段2：放大 + 模糊成背景 → 回调 onSwipeUpPlay(album)。
-    val swipeUpProgress = remember { mutableFloatStateOf(0f) } // 0..1 翻转进度
+    // ===== 上滑播放整张专辑（v1.80 修正翻转方向与行程）=====
+    // 阶段1（跟手）：中心专辑向外翻转（rotationX 正向 0..180°，外翻）；
+    // 过阈值松手后先由惯性补完剩余角度直到 180° 翻到背面，再进入阶段2：放大 + 模糊成背景 → 回调 onSwipeUpPlay(album)。
+    val swipeUpProgress = remember { mutableFloatStateOf(0f) } // 0..1 翻转进度（对应 0..180°）
     val swipeUpStage2 = remember { mutableFloatStateOf(0f) }   // 0..1 放大+模糊进度
     val swipeUpDragPx = remember { mutableFloatStateOf(0f) }   // 当前向上拖拽像素
     val swipeScope = rememberCoroutineScope()
@@ -374,6 +376,9 @@ fun AlbumCoverFlow(
                 .pointerInput(Unit) {
                     val downThreshold = with(density) { 60.dp.toPx() }
                     val upThreshold = with(density) { 72.dp.toPx() }
+                    // 手指行程：144dp 走完 180°，阈值 72dp 恰好对应翻到 90°（侧立），
+                    // 松手后剩余 90°→180° 由收尾动画补完，翻到背面。
+                    val upSpan = with(density) { 144.dp.toPx() }
                     detectVerticalDragGestures(
                         onDragStart = {
                             if (!swipeLocked.value) {
@@ -387,18 +392,19 @@ fun AlbumCoverFlow(
                                 when {
                                     dragAcc >= downThreshold -> onBack()
                                     -dragAcc >= upThreshold -> {
-                                        // 上滑过阈值（v1.78）：先把翻转补完，再放大 + 模糊成背景，最后播放整张专辑
+                                        // 上滑过阈值（v1.80）：继续外翻补完到 180° 背面，再放大 + 模糊成背景
                                         swipeLocked.value = true
                                         swipeScope.launch {
                                             val cur = swipeUpProgress.floatValue
                                             if (cur < 1f) {
-                                                val ms = (160 * (1f - cur)).toInt().coerceAtLeast(60)
+                                                // 剩余角度越大给的时间越多，速度与手感一致（约 520ms 走完 180°）
+                                                val ms = (520 * (1f - cur)).toInt().coerceAtLeast(90)
                                                 animate(
                                                     cur, 1f,
-                                                    animationSpec = tween(durationMillis = ms, easing = LinearEasing),
+                                                    animationSpec = tween(durationMillis = ms, easing = FastOutSlowInEasing),
                                                 ) { v, _ -> swipeUpProgress.floatValue = v }
                                             }
-                                            // 翻转完成后才进入第二段：放大 + 模糊
+                                            // 翻满 180° 到背面后才进入第二段：放大 + 模糊
                                             animate(
                                                 swipeUpStage2.floatValue, 1f,
                                                 animationSpec = tween(durationMillis = 260, easing = LinearEasing),
@@ -442,7 +448,7 @@ fun AlbumCoverFlow(
                             if (dragAcc < 0f) {
                                 // 上滑：卡片跟手翻转 + 放大 + 模糊（进度 0..1）
                                 swipeUpDragPx.floatValue = -dragAcc
-                                swipeUpProgress.floatValue = (-dragAcc / upThreshold).coerceIn(0f, 1f)
+                                swipeUpProgress.floatValue = (-dragAcc / upSpan).coerceIn(0f, 1f)
                                 change.consume()
                             } else {
                                 swipeUpDragPx.floatValue = 0f
@@ -502,11 +508,12 @@ fun AlbumCoverFlow(
                                 if (up > 0.001f || bloom > 0.001f) {
                                     if (isCenteredCard) {
                                         val dn = this.density
-                                        // 阶段1：跟手向上翻转（0..1 走完 -78°）
-                                        rotationX = -78f * up
-                                        translationY = -36f * dn * up
-                                        cameraDistance = 14f * dn
-                                        // 阶段2：翻转完成后才放大 + 模糊成背景
+                                        // 阶段1：外翻（正向 rotationX，0..180°），不再内翻
+                                        rotationX = 180f * up
+                                        translationY = -20f * dn * up
+                                        // 相机距离适当拉远，0..180° 全程透视自然，不在 90° 附近夸张变形
+                                        cameraDistance = 20f * dn
+                                        // 阶段2：翻满 180° 到背面后才放大 + 模糊成背景
                                         sc *= 1f + 0.9f * bloom
                                         if (Build.VERSION.SDK_INT >= 31) {
                                             val r = bloom * 26f * dn
@@ -532,7 +539,30 @@ fun AlbumCoverFlow(
                                 scaleY = sc
                             }
                     ) {
-                        albums.getOrNull(real)?.let { AlbumArtContent(album = it) }
+                        val album = albums.getOrNull(real)
+                        if (album != null) {
+                            // 正面：翻转未过半（0..90°）时可见
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .graphicsLayer { alpha = if (swipeUpProgress.floatValue < 0.5f) 1f else 0f }
+                            ) {
+                                AlbumArtContent(album = album)
+                            }
+                            // 背面：仅中心卡片挂载；内层再翻 180° 抵消父层旋转，到 180° 时正立展示背面
+                            if (c == centeredIndex.value) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .graphicsLayer {
+                                            rotationX = 180f
+                                            alpha = if (swipeUpProgress.floatValue >= 0.5f) 1f else 0f
+                                        }
+                                ) {
+                                    AlbumBackContent(album = album)
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -657,6 +687,68 @@ private fun AlbumArtContent(album: Album) {
                 contentDescription = album.name,
                 modifier = Modifier.fillMaxSize(),
                 contentScale = ContentScale.Crop,
+            )
+        }
+    }
+}
+
+/** 专辑背面（v1.80）：深色卡面 + 封面暗化铺底 + 专辑名/歌手/曲数，翻满 180° 后展示 */
+@Composable
+private fun AlbumBackContent(album: Album) {
+    val context = LocalContext.current
+    var bmp by remember(album.albumId, album.customCoverUri) {
+        mutableStateOf(CoverCache.get(album))
+    }
+    LaunchedEffect(album.albumId, album.customCoverUri) {
+        if (bmp == null) {
+            CoverCache.decodeLive(context, album)?.let {
+                CoverCache.put(album, it)
+                bmp = it
+            }
+        }
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF121419))
+            .border(1.dp, Color(0x40FFFFFF))
+    ) {
+        bmp?.let {
+            Image(
+                bitmap = it,
+                contentDescription = null,
+                modifier = Modifier.fillMaxSize().graphicsLayer { alpha = 0.28f },
+                contentScale = ContentScale.Crop,
+            )
+        }
+        Box(Modifier.fillMaxSize().background(Color(0x99000000)))
+        Column(
+            modifier = Modifier.align(Alignment.Center).padding(horizontal = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Text(
+                text = album.name,
+                fontSize = 11.sp,
+                maxLines = 2,
+                textAlign = TextAlign.Center,
+                color = Color.White,
+            )
+            Spacer(Modifier.size(3.dp))
+            Text(
+                text = album.artist,
+                fontSize = 8.sp,
+                maxLines = 1,
+                textAlign = TextAlign.Center,
+                color = Color(0xCCFFFFFF),
+            )
+            Spacer(Modifier.size(5.dp))
+            Box(Modifier.size(width = 18.dp, height = 1.dp).background(Color(0x66FFFFFF)))
+            Spacer(Modifier.size(5.dp))
+            Text(
+                text = "${album.trackCount} 首",
+                fontSize = 8.sp,
+                color = Color(0x99FFFFFF),
             )
         }
     }
