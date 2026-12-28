@@ -1132,7 +1132,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                     } else {
                         playOnline(c)
                     }
-                    _coverMessage.value = "在线播放：${song.title}"
+                    // v1.82：在线播放起播后不再弹「在线播放：xxx」气泡，解析提示一并清掉
+                    _coverMessage.value = null
                     onDone?.invoke(true, "在线播放：${song.title}")
                 }
             } catch (t: Throwable) {
@@ -1391,23 +1392,65 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
+     * 按用户选择的音质解析下载直链（v1.82）：
+     *  - LX 音源（内置酷我搜索）：先取酷我对应音质直链并校验（128K/320K/FLAC），
+     *    失败再让脚本按对应 quality 解析兜底；
+     *  - REST 音源：按 level/br 请求目标音质。
+     * 拿不到目标音质就抛错（不静默降级，避免选了无损却下到 128K）。
+     */
+    private suspend fun resolveDownloadUrl(
+        song: OnlineSong,
+        source: MusicSource,
+        quality: DownloadQuality,
+    ): String {
+        if (source.isLxScript) {
+            OnlineMusicApi.kwQualityUrl(song.id, quality, song.durationMs)?.let { return it }
+            val qParam = when (quality) {
+                DownloadQuality.STANDARD -> "128k"
+                DownloadQuality.HIGH -> "320k"
+                DownloadQuality.LOSSLESS -> "flac"
+            }
+            return try {
+                LxSource.musicUrl(
+                    scriptUrl = source.baseUrl,
+                    songmid = song.id,
+                    name = song.title,
+                    singer = song.artist,
+                    source = "kw",
+                    quality = qParam,
+                )
+            } catch (t: Throwable) {
+                throw java.io.IOException("该音源没有可用的${quality.label}音质（${quality.detail}）")
+            }
+        }
+        return OnlineMusicApi.restQualityUrl(source.baseUrl, song.id, quality)
+            ?: throw java.io.IOException("该音源没有可用的${quality.label}音质（${quality.detail}）")
+    }
+
+    /**
      * 下载在线搜索到的歌曲进本地曲库，成功后自动用原播放器播放：
      * 音源取播放直链 → 写入公共 Music/TENGMUSIC（MediaStore/扫描入库）→ 重扫曲库 → selectTrack 播放。
      * v1.78：下载时一并保存封面（写 ID3 + 私有目录缓存）与歌词（同名 .lrc），
      * 下载完即可显示封面/歌词；并校验实际时长，避免静默下到试听片段。
+     * v1.82：支持按所选音质下载（标准 128K / 高品 320K / 无损 FLAC），无损用 .flac 文件名与 MIME。
      */
-    fun downloadOnlineSong(song: OnlineSong, source: MusicSource) {
-        _coverMessage.value = "正在获取链接：${song.title}"
+    fun downloadOnlineSong(
+        song: OnlineSong,
+        source: MusicSource,
+        quality: DownloadQuality = DownloadQuality.HIGH,
+    ) {
+        _coverMessage.value = "正在获取${quality.label}音质链接：${song.title}"
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val audioUrl = resolveOnlineAudioUrl(song, source)
-                _coverMessage.value = "正在下载：${song.title}"
-                val newId = saveOnlineSong(getApplication(), song, audioUrl) { got ->
+                val audioUrl = resolveDownloadUrl(song, source, quality)
+                val ext = if (quality == DownloadQuality.LOSSLESS) "flac" else "mp3"
+                _coverMessage.value = "正在下载（${quality.label}）：${song.title}"
+                val newId = saveOnlineSong(getApplication(), song, audioUrl, ext) { got ->
                     val mb = got / (1024 * 1024)
-                    if (mb > 0) _coverMessage.value = "正在下载：${song.title}（${mb}MB）"
+                    if (mb > 0) _coverMessage.value = "正在下载（${quality.label}）：${song.title}（${mb}MB）"
                 }
-                val baseName = onlineFileName(song).substringBeforeLast('.')
-                val audioUri = onlineAudioUri(getApplication(), song, newId)
+                val baseName = onlineFileName(song, ext).substringBeforeLast('.')
+                val audioUri = onlineAudioUri(getApplication(), song, newId, ext)
 
                 // 封面：抓图并写进 MP3 的 ID3，同时在私有目录缓存一份（播放器优先读缓存）
                 val coverBytes = song.coverUrl?.let { OnlineMusicApi.fetchBytes(it) }
@@ -1416,12 +1459,15 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                         val dir = java.io.File(getApplication<Application>().filesDir, "covers").apply { mkdirs() }
                         java.io.File(dir, "$baseName.jpg").writeBytes(coverBytes)
                     }
-                    audioUri?.let { u ->
-                        runCatching {
-                            Id3Tag.writeCoverArt(
-                                getApplication(), u, coverBytes, "image/jpeg",
-                                title = song.title, artist = song.artist, album = song.album,
-                            )
+                    // ID3 只写 MP3；无损 FLAC 不写 ID3（封面走私有目录缓存 + 系统扫描）
+                    if (ext == "mp3") {
+                        audioUri?.let { u ->
+                            runCatching {
+                                Id3Tag.writeCoverArt(
+                                    getApplication(), u, coverBytes, "image/jpeg",
+                                    title = song.title, artist = song.artist, album = song.album,
+                                )
+                            }
                         }
                     }
                 }
@@ -1437,7 +1483,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 }
 
                 // 写入封面后重扫音频文件，刷新系统曲库的元数据/专辑封面
-                rescanAudioFile(getApplication(), song)
+                rescanAudioFile(getApplication(), song, ext)
 
                 // 同步重扫曲库（不走 refreshLibrary 的异步竞态），定位新歌并用原播放器播放
                 val loaded = AudioRepository.loadTracks(getApplication())
@@ -1450,9 +1496,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 val warning = audioUri?.let { detectPreviewWarning(getApplication(), it, song) }
                 if (idx >= 0) {
                     withContext(Dispatchers.Main) { selectTrack(idx) }
-                    _coverMessage.value = warning ?: "已下载：${song.title}，开始播放"
+                    _coverMessage.value = warning ?: "已下载：${song.title}（${quality.label}），开始播放"
                 } else {
-                    _coverMessage.value = warning ?: "已下载：${song.title}（稍后可在曲库看到）"
+                    _coverMessage.value = warning ?: "已下载：${song.title}（${quality.label}，稍后可在曲库看到）"
                 }
             } catch (t: Throwable) {
                 _coverMessage.value = "下载失败：${t.message ?: t.javaClass.simpleName}"
@@ -1461,7 +1507,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** 下载后音频的 Uri（API29+ 用 MediaStore 音频 Uri + id；旧版用公共目录文件） */
-    private fun onlineAudioUri(context: android.content.Context, song: OnlineSong, id: Long): Uri? {
+    private fun onlineAudioUri(context: android.content.Context, song: OnlineSong, id: Long, ext: String = "mp3"): Uri? {
         if (android.os.Build.VERSION.SDK_INT >= 29 && id >= 0) {
             return android.content.ContentUris.withAppendedId(
                 android.provider.MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id
@@ -1471,7 +1517,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_MUSIC),
             "TENGMUSIC",
         )
-        val f = java.io.File(dir, onlineFileName(song))
+        val f = java.io.File(dir, onlineFileName(song, ext))
         return if (f.exists()) Uri.fromFile(f) else null
     }
 
@@ -1525,25 +1571,25 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** 写 ID3 后重扫音频文件，刷新系统曲库里的封面/元数据（拿绝对路径；文件不存在则跳过） */
-    private fun rescanAudioFile(context: android.content.Context, song: OnlineSong) {
+    private fun rescanAudioFile(context: android.content.Context, song: OnlineSong, ext: String = "mp3") {
         val path = java.io.File(
             java.io.File(
                 android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_MUSIC),
                 "TENGMUSIC",
             ),
-            onlineFileName(song),
+            onlineFileName(song, ext),
         ).absolutePath
         if (!java.io.File(path).exists()) return
         val latch = java.util.concurrent.CountDownLatch(1)
         android.media.MediaScannerConnection.scanFile(
-            context, arrayOf(path), arrayOf("audio/mpeg")
+            context, arrayOf(path), arrayOf(if (ext == "flac") "audio/flac" else "audio/mpeg")
         ) { _, _ -> latch.countDown() }
         latch.await(3, java.util.concurrent.TimeUnit.SECONDS)
     }
 
     /** 下载文件的落盘名（歌名含非法字符时替换为 _） */
-    private fun onlineFileName(song: OnlineSong): String {
-        val raw = "${song.artist} - ${song.title}.mp3"
+    private fun onlineFileName(song: OnlineSong, ext: String = "mp3"): String {
+        val raw = "${song.artist} - ${song.title}.$ext"
         return raw.replace(Regex("[\\\\/:*?\"<>|]"), "_")
     }
 
@@ -1557,14 +1603,16 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         context: android.content.Context,
         song: OnlineSong,
         audioUrl: String,
+        ext: String = "mp3",
         onProgress: (Long) -> Unit,
     ): Long {
-        val name = onlineFileName(song)
+        val name = onlineFileName(song, ext)
+        val mime = if (ext == "flac") "audio/flac" else "audio/mpeg"
         return if (android.os.Build.VERSION.SDK_INT >= 29) {
             val cr = context.contentResolver
             val values = android.content.ContentValues().apply {
                 put(android.provider.MediaStore.Audio.Media.DISPLAY_NAME, name)
-                put(android.provider.MediaStore.Audio.Media.MIME_TYPE, "audio/mpeg")
+                put(android.provider.MediaStore.Audio.Media.MIME_TYPE, mime)
                 put(
                     android.provider.MediaStore.Audio.Media.RELATIVE_PATH,
                     android.os.Environment.DIRECTORY_MUSIC + "/TENGMUSIC",
@@ -1598,7 +1646,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 OnlineMusicApi.download(audioUrl, it, onProgress)
             }
             android.media.MediaScannerConnection.scanFile(
-                context, arrayOf(f.absolutePath), arrayOf("audio/mpeg"), null
+                context, arrayOf(f.absolutePath), arrayOf(mime), null
             )
             -1L
         }

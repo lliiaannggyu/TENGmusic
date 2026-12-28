@@ -23,12 +23,15 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
 import androidx.wear.compose.foundation.lazy.ScalingLazyColumn
 import androidx.wear.compose.foundation.lazy.items
 import androidx.wear.compose.foundation.lazy.rememberScalingLazyListState
@@ -79,6 +82,8 @@ fun OnlineSearchScreen(
     var searching by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var results by remember { mutableStateOf<List<OnlineSong>>(emptyList()) }
+    // v1.82：点「下载」先进入音质/歌词选择页，确认后再下载
+    var downloadReq by remember { mutableStateOf<Pair<OnlineSong, MusicSource>?>(null) }
     val scope = rememberCoroutineScope()
 
     // 音源列表变化时把选中下标拉回有效范围
@@ -321,8 +326,11 @@ fun OnlineSearchScreen(
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
                         ) {
+                            // v1.82：左侧显示每首歌的专辑封面（无封面用音符占位）
+                            OnlineCoverThumb(url = song.coverUrl, size = 28.dp)
+                            Spacer(Modifier.width(6.dp))
                             Column(Modifier.weight(1f)) {
                                 Text(song.title, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 val sub = listOf(song.artist, song.album)
@@ -348,13 +356,49 @@ fun OnlineSearchScreen(
                                 fontSize = 8.sp,
                                 color = themeAccent(),
                                 modifier = Modifier.clickable {
-                                    currentSource?.let { vm.downloadOnlineSong(song, it) }
+                                    currentSource?.let { downloadReq = song to it }
                                 }.padding(horizontal = 4.dp, vertical = 2.dp),
                             )
                         }
                     }
                 }
             }
+        }
+        // 下载音质选择页（v1.82）：覆盖在搜索页上方
+        downloadReq?.let { (song, src) ->
+            OnlineDownloadPage(
+                vm = vm,
+                song = song,
+                source = src,
+                onDismiss = { downloadReq = null },
+            )
+        }
+    }
+}
+
+/** 在线封面小图（v1.82）：搜索结果左侧 / 下载页共用；无封面显示音符占位 */
+@Composable
+internal fun OnlineCoverThumb(url: String?, size: androidx.compose.ui.unit.Dp) {
+    Box(
+        modifier = Modifier
+            .size(size)
+            .clip(RoundedCornerShape((size.value * 0.22f).dp))
+            .background(Color(0x22FFFFFF)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = Icons.Filled.MusicNote,
+            contentDescription = null,
+            tint = Color(0x66FFFFFF),
+            modifier = Modifier.size(size * 0.5f),
+        )
+        if (!url.isNullOrBlank()) {
+            AsyncImage(
+                model = url,
+                contentDescription = null,
+                modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Crop,
+            )
         }
     }
 }

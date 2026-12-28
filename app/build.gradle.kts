@@ -12,8 +12,8 @@ android {
         applicationId = "com.tengwear.tengmusic"
         minSdk = 25          // Android 7.1：Wear OS 手表与普通安卓手机均可安装
         targetSdk = 36
-        versionCode = 81
-        versionName = "1.81"
+        versionCode = 82
+        versionName = "1.82"
     }
 
     buildFeatures {

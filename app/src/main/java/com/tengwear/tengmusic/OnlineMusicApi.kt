@@ -25,6 +25,13 @@ data class OnlineSong(
         }
 }
 
+/** 下载音质选项（v1.82） */
+enum class DownloadQuality(val label: String, val detail: String) {
+    STANDARD("标准", "128K · MP3"),
+    HIGH("高品", "320K · MP3"),
+    LOSSLESS("无损", "FLAC"),
+}
+
 /**
  * 在线音源访问层（网易云接口兼容协议，HttpURLConnection 零依赖实现）。
  *
@@ -132,14 +139,25 @@ object OnlineMusicApi {
     }
 
     /**
-     * 酷我 320k MP3 直链（v1.78）：LX 脚本（m-api.ceseet.me）只返回 128k，下载体积太小；
-     * 内置搜索走的就是酷我 rid，直接用酷我公开转换接口取 320k。
-     * 校验：返回码 200、bitrate>=320、format=mp3，且时长不能明显短于歌曲时长（挡掉试听片段）。
+     * 酷我按音质取直链（v1.82 泛化自 v1.78 的 320k 逻辑）：
+     *  - 标准：128k MP3
+     *  - 高品：320k MP3
+     *  - 无损：FLAC（2000kflac）
+     * 校验：返回码 200、格式匹配、码率达到下限，且时长不能明显短于歌曲时长（挡掉试听片段）。
+     * 音源不提供该音质时返回 null。
      */
-    fun kwHighQualityUrl(rid: String, expectedDurationMs: Long = 0L): String? {
+    fun kwQualityUrl(rid: String, quality: DownloadQuality, expectedDurationMs: Long = 0L): String? {
         if (rid.isBlank()) return null
-        val url = "https://nmobi.kuwo.cn/mobi.s?f=web&type=convert_url_with_sign&br=320kmp3&rid=" +
-            enc(rid) + "&source=kwplayercar_ar_6.0.0.9_B_jiakong_vh.apk&user=7e09dbb97053f47e"
+        val brParam: String
+        val minBitrate: Int
+        val wantFormat: String
+        when (quality) {
+            DownloadQuality.STANDARD -> { brParam = "128kmp3"; minBitrate = 96; wantFormat = "mp3" }
+            DownloadQuality.HIGH -> { brParam = "320kmp3"; minBitrate = 320; wantFormat = "mp3" }
+            DownloadQuality.LOSSLESS -> { brParam = "2000kflac"; minBitrate = 500; wantFormat = "flac" }
+        }
+        val url = "https://nmobi.kuwo.cn/mobi.s?f=web&type=convert_url_with_sign&br=" + brParam +
+            "&rid=" + enc(rid) + "&source=kwplayercar_ar_6.0.0.9_B_jiakong_vh.apk&user=7e09dbb97053f47e"
         val text = httpText(url, 8000) ?: return null
         return try {
             val root = JSONObject(text)
@@ -149,12 +167,54 @@ object OnlineMusicApi {
             if (!link.startsWith("http")) return null
             val dur = data.optInt("duration", 0)
             if (expectedDurationMs > 5000 && dur > 0 && dur * 1000L < expectedDurationMs * 4 / 5) return null
-            if (data.optInt("bitrate", 0) < 320) return null
+            if (data.optInt("bitrate", 0) < minBitrate) return null
             val fmt = data.optString("format", "")
-            if (fmt.isNotEmpty() && !fmt.equals("mp3", true)) return null
+            if (fmt.isNotEmpty() && !fmt.equals(wantFormat, true)) return null
             link
         } catch (_: Throwable) {
             null
+        }
+    }
+
+    /** 酷我 320k MP3 直链（v1.78 保留供在线播放默认高音质使用） */
+    fun kwHighQualityUrl(rid: String, expectedDurationMs: Long = 0L): String? =
+        kwQualityUrl(rid, DownloadQuality.HIGH, expectedDurationMs)
+
+    /**
+     * REST（网易云兼容）音源按音质取直链（v1.82）：
+     *  - 标准：level=standard / br=128000
+     *  - 高品：level=exhigh / br=320000
+     *  - 无损：level=lossless / br=999000
+     * 音源不提供该音质返回 null。
+     */
+    fun restQualityUrl(baseUrl: String, id: String, quality: DownloadQuality): String? {
+        val base = trimBase(baseUrl)
+        val level: String
+        val br: String
+        when (quality) {
+            DownloadQuality.STANDARD -> { level = "standard"; br = "128000" }
+            DownloadQuality.HIGH -> { level = "exhigh"; br = "320000" }
+            DownloadQuality.LOSSLESS -> { level = "lossless"; br = "999000" }
+        }
+        val candidates = listOf(
+            base + "/song/url/v1?id=" + enc(id) + "&level=" + level,
+            base + "/song/url?id=" + enc(id) + "&br=" + br,
+        )
+        for (u in candidates) {
+            val text = httpText(u, 8000) ?: continue
+            val link = parsePlayUrl(text)
+            if (!link.isNullOrBlank() && link.startsWith("http")) return link
+        }
+        return null
+    }
+
+    /** 探测某首歌在指定音源下是否有目标音质（供下载页选项可用性展示） */
+    fun probeQuality(song: OnlineSong, isLx: Boolean, baseUrl: String, quality: DownloadQuality): Boolean {
+        return try {
+            if (isLx) kwQualityUrl(song.id, quality, song.durationMs) != null
+            else restQualityUrl(baseUrl, song.id, quality) != null
+        } catch (_: Throwable) {
+            false
         }
     }
 
