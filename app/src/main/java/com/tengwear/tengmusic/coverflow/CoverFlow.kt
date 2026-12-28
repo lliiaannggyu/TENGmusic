@@ -40,6 +40,8 @@ fun CoverFlow(
     modifier: Modifier = Modifier,
     /** used to make the scrolling accessible to the outside */
     state: CoverFlowState = rememberCoverFlowState(),
+    /** 是否允许用户触摸横向滚动（上滑翻卡期间会关闭，防止手势互相打断） */
+    userScrollEnabled: Boolean = true,
     /** used to configure the design */
     params: CoverFlowParams = CoverFlowParams(),
     /** used to add list items in the [CoverFlowScope] */
@@ -60,6 +62,7 @@ fun CoverFlow(
             },
         verticalAlignment = Alignment.CenterVertically,
         state = state.lazyListState,
+        userScrollEnabled = userScrollEnabled,
         flingBehavior = remember(state) { bouncySnapFlingBehavior(state) },
     ) {
         if (size != IntSize.Zero) {

@@ -21,7 +21,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.FlingBehavior
 import androidx.compose.foundation.gestures.ScrollScope
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.rememberScrollableState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -56,6 +57,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.wear.compose.foundation.rotary.RotaryScrollableDefaults
 import androidx.wear.compose.foundation.rotary.rotaryScrollable
@@ -157,6 +159,7 @@ fun AlbumCoverFlow(
     val swipeUpDragPx = remember { mutableFloatStateOf(0f) }   // 当前向上拖拽像素
     val swipeScope = rememberCoroutineScope()
     val swipeLocked = remember { mutableStateOf(false) }      // 收尾动画期间不再响应手势
+    val swipeDragging = remember { mutableStateOf(false) }    // 上滑手势进行中：锁住横向浏览与表冠
 
     // 首次定位只允许执行一次：此前 LaunchedEffect(active, albums.size) 在
     // 「从专辑详情返回专辑流」时也会重新触发 —— 把用户硬拽回当前播放专辑，
@@ -339,6 +342,8 @@ fun AlbumCoverFlow(
         val scaledFling = remember(decay) {
             object : FlingBehavior {
                 override suspend fun ScrollScope.performFling(initialVelocity: Float): Float {
+                    // 上滑翻卡期间不接受表冠惯性滚动，避免把正在翻转的卡片切走
+                    if (swipeDragging.value || swipeLocked.value) return 0f
                     val v0 = initialVelocity * flingHolder.value
                     if (abs(v0) <= 50f) return v0
                     var lastValue = 0f
@@ -353,13 +358,21 @@ fun AlbumCoverFlow(
             }
         }
         val scaledListState = listState?.let { ls ->
-            rememberScrollableState { delta -> ls.dispatchRawDelta(delta * sensHolder.value) }
+            rememberScrollableState { delta ->
+                // 上滑翻卡期间表冠不驱动列表
+                if (swipeDragging.value || swipeLocked.value) 0f
+                else ls.dispatchRawDelta(delta * sensHolder.value)
+            }
         }
+        // 上滑跟手/收尾期间锁住横向浏览（触摸 + 表冠），防止卡片被切走或动画被打断
+        val swipeBusy = swipeDragging.value || swipeLocked.value
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .let { m ->
+                    // 始终挂载 rotaryScrollable（保持 modifier 结构稳定，避免上滑途中节点重建导致手势取消）；
+                    // 上滑期间由 scaledListState / scaledFling 的忙门返回 0 来忽略表冠输入。
                     if (scaledListState != null) {
                         m.rotaryScrollable(
                             RotaryScrollableDefaults.behavior(
@@ -379,81 +392,117 @@ fun AlbumCoverFlow(
                     // 手指行程：144dp 走完 180°，阈值 72dp 恰好对应翻到 90°（侧立），
                     // 松手后剩余 90°→180° 由收尾动画补完，翻到背面。
                     val upSpan = with(density) { 144.dp.toPx() }
-                    detectVerticalDragGestures(
-                        onDragStart = {
-                            if (!swipeLocked.value) {
+                    val slop = viewConfiguration.touchSlop
+
+                    // 松手/取消结算：上滑提交翻转 / 下滑返回 / 未过阈值回弹
+                    fun settle() {
+                        if (swipeLocked.value) return
+                        when {
+                            dragAcc >= downThreshold -> {
                                 dragAcc = 0f
+                                swipeDragging.value = false
                                 swipeUpDragPx.floatValue = 0f
+                                swipeUpProgress.floatValue = 0f
                                 swipeUpStage2.floatValue = 0f
+                                onBack()
                             }
-                        },
-                        onDragEnd = {
-                            if (!swipeLocked.value) {
-                                when {
-                                    dragAcc >= downThreshold -> onBack()
-                                    -dragAcc >= upThreshold -> {
-                                        // 上滑过阈值（v1.80）：继续外翻补完到 180° 背面，再放大 + 模糊成背景
-                                        swipeLocked.value = true
-                                        swipeScope.launch {
-                                            val cur = swipeUpProgress.floatValue
-                                            if (cur < 1f) {
-                                                // 剩余角度越大给的时间越多，速度与手感一致（约 520ms 走完 180°）
-                                                val ms = (520 * (1f - cur)).toInt().coerceAtLeast(90)
-                                                animate(
-                                                    cur, 1f,
-                                                    animationSpec = tween(durationMillis = ms, easing = FastOutSlowInEasing),
-                                                ) { v, _ -> swipeUpProgress.floatValue = v }
-                                            }
-                                            // 翻满 180° 到背面后才进入第二段：放大 + 模糊
-                                            animate(
-                                                swipeUpStage2.floatValue, 1f,
-                                                animationSpec = tween(durationMillis = 260, easing = LinearEasing),
-                                            ) { v, _ -> swipeUpStage2.floatValue = v }
-                                            val list = albumsHolder.value
-                                            val ac = list.size
-                                            val album = if (ac > 0) {
-                                                val r = ((centeredIndex.value - cloneHolder.value) % ac + ac) % ac
-                                                list.getOrNull(r)
-                                            } else null
-                                            if (album != null) onSwipeUpPlay(album)
-                                        }
+                            -dragAcc >= upThreshold -> {
+                                // 上滑过阈值：继续外翻补完到 180° 背面，再放大 + 模糊成背景
+                                swipeLocked.value = true
+                                swipeDragging.value = false
+                                swipeScope.launch {
+                                    val cur = swipeUpProgress.floatValue
+                                    if (cur < 1f) {
+                                        // 剩余角度越大给的时间越多，速度与手感一致（约 520ms 走完 180°）
+                                        val ms = (520 * (1f - cur)).toInt().coerceAtLeast(90)
+                                        animate(
+                                            cur, 1f,
+                                            animationSpec = tween(durationMillis = ms, easing = FastOutSlowInEasing),
+                                        ) { v, _ -> swipeUpProgress.floatValue = v }
                                     }
-                                    else -> {
-                                        // 未过阈值：回弹复位
-                                        swipeScope.launch {
-                                            animate(
-                                                swipeUpProgress.floatValue, 0f,
-                                                animationSpec = tween(durationMillis = 160, easing = LinearEasing),
-                                            ) { v, _ -> swipeUpProgress.floatValue = v }
-                                            swipeUpDragPx.floatValue = 0f
-                                        }
-                                    }
+                                    // 翻满 180° 到背面后才进入第二段：放大 + 模糊
+                                    animate(
+                                        swipeUpStage2.floatValue, 1f,
+                                        animationSpec = tween(durationMillis = 260, easing = LinearEasing),
+                                    ) { v, _ -> swipeUpStage2.floatValue = v }
+                                    val list = albumsHolder.value
+                                    val ac = list.size
+                                    val album = if (ac > 0) {
+                                        val r = ((centeredIndex.value - cloneHolder.value) % ac + ac) % ac
+                                        list.getOrNull(r)
+                                    } else null
+                                    if (album != null) onSwipeUpPlay(album)
                                 }
                             }
-                        },
-                        onDragCancel = {
-                            if (!swipeLocked.value) {
+                            else -> {
+                                // 未过阈值：回弹复位（回弹期间也锁住浏览，避免动画被横向操作打断）
+                                swipeLocked.value = true
+                                swipeDragging.value = false
                                 swipeScope.launch {
                                     animate(
                                         swipeUpProgress.floatValue, 0f,
                                         animationSpec = tween(durationMillis = 160, easing = LinearEasing),
                                     ) { v, _ -> swipeUpProgress.floatValue = v }
                                     swipeUpDragPx.floatValue = 0f
+                                    swipeLocked.value = false
                                 }
                             }
-                        },
-                    ) { change, dragAmount ->
-                        if (!swipeLocked.value) {
-                            dragAcc += dragAmount
-                            if (dragAcc < 0f) {
-                                // 上滑：卡片跟手翻转 + 放大 + 模糊（进度 0..1）
-                                swipeUpDragPx.floatValue = -dragAcc
-                                swipeUpProgress.floatValue = (-dragAcc / upSpan).coerceIn(0f, 1f)
-                                change.consume()
-                            } else {
-                                swipeUpDragPx.floatValue = 0f
-                                swipeUpProgress.floatValue = 0f
+                        }
+                    }
+
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                        dragAcc = 0f
+                        var accX = 0f
+                        var accY = 0f
+                        var cursor = down.position
+                        var decided = false
+                        var ours = false
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) break
+                            val dx = change.position.x - cursor.x
+                            val dy = change.position.y - cursor.y
+                            cursor = change.position
+                            if (!decided) {
+                                accX += dx
+                                accY += dy
+                                if (abs(accX) > slop || abs(accY) > slop) {
+                                    decided = true
+                                    // 方向锁定：竖向分量占优 = 上滑翻卡，由本手势全权接管；
+                                    // 横向占优 = 普通左右浏览，放行给 LazyRow，不消费。
+                                    ours = abs(accY) >= abs(accX)
+                                    if (!ours) break
+                                    if (!swipeLocked.value) {
+                                        swipeDragging.value = true
+                                        swipeUpDragPx.floatValue = 0f
+                                        swipeUpStage2.floatValue = 0f
+                                    }
+                                } else {
+                                    continue
+                                }
                             }
+                            if (ours) {
+                                // 在 Initial 阶段就消费位移，横向 LazyRow / 点击拿不到移动事件
+                                change.consume()
+                                if (!swipeLocked.value) {
+                                    dragAcc += dy
+                                    if (dragAcc < 0f) {
+                                        // 上滑：卡片跟手翻转（进度 0..1 对应 0..180°）
+                                        swipeUpDragPx.floatValue = -dragAcc
+                                        swipeUpProgress.floatValue = (-dragAcc / upSpan).coerceIn(0f, 1f)
+                                    } else {
+                                        swipeUpDragPx.floatValue = 0f
+                                        swipeUpProgress.floatValue = 0f
+                                    }
+                                }
+                            }
+                        }
+                        if (ours) {
+                            settle()
+                        } else {
+                            swipeDragging.value = false
                         }
                     }
                 }
@@ -461,6 +510,7 @@ fun AlbumCoverFlow(
             CoverFlow(
                 state = state,
                 modifier = Modifier.fillMaxSize(),
+                userScrollEnabled = !swipeBusy,
                 params = CoverFlowParams(
                     size = sizeFraction,
                     offset = 0.4f,
